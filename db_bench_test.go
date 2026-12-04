@@ -141,7 +141,7 @@ func BenchmarkDBIndexHeapPerKey(b *testing.B) {
 	for _, count := range []int{1_000, 10_000, 100_000} {
 		b.Run(fmt.Sprintf("%d-keys", count), func(b *testing.B) {
 			b.StopTimer()
-			path := createBenchmarkFixture(b, count, false)
+			path := createBenchmarkFixture(b, count)
 			runtime.GC()
 			var before, after runtime.MemStats
 			runtime.ReadMemStats(&before)
@@ -162,7 +162,6 @@ func BenchmarkDBIndexHeapPerKey(b *testing.B) {
 			b.ReportMetric(float64(len(db.index)), "index-keys")
 			b.Cleanup(func() {
 				_ = os.Remove(path)
-				_ = os.Remove(path + ".index")
 			})
 			b.StartTimer()
 			for i := 0; i < b.N; i++ {
@@ -172,32 +171,16 @@ func BenchmarkDBIndexHeapPerKey(b *testing.B) {
 	}
 }
 
-func BenchmarkDBOpenWithoutSnapshot(b *testing.B) {
-	benchmarkOpen(b, false)
-}
-
-func BenchmarkDBOpenWithSnapshot(b *testing.B) {
-	benchmarkOpen(b, true)
-}
-
-func benchmarkOpen(b *testing.B, withSnapshot bool) {
+func BenchmarkDBOpen(b *testing.B) {
 	for _, count := range []int{1_000, 10_000, 100_000} {
 		b.Run(fmt.Sprintf("%d-keys", count), func(b *testing.B) {
-			path := createBenchmarkFixture(b, count, true)
-			snapshotPath := path + ".index"
-			if !withSnapshot {
-				removeBenchmarkSnapshot(b, snapshotPath)
-			}
+			path := createBenchmarkFixture(b, count)
 			b.Cleanup(func() {
 				_ = os.Remove(path)
-				_ = os.Remove(snapshotPath)
 			})
 
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				if !withSnapshot {
-					removeBenchmarkSnapshot(b, snapshotPath)
-				}
 				db, err := Open(path)
 				if err != nil {
 					b.Fatal(err)
@@ -212,16 +195,9 @@ func benchmarkOpen(b *testing.B, withSnapshot bool) {
 	}
 }
 
-func removeBenchmarkSnapshot(b *testing.B, path string) {
-	b.Helper()
-	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-		b.Fatal(err)
-	}
-}
-
 func openBenchmarkDB(b *testing.B, count int) (*DB, []byte, []byte) {
 	b.Helper()
-	path := createBenchmarkFixture(b, count, false)
+	path := createBenchmarkFixture(b, count)
 	db, err := Open(path)
 	if err != nil {
 		b.Fatal(err)
@@ -229,14 +205,13 @@ func openBenchmarkDB(b *testing.B, count int) (*DB, []byte, []byte) {
 	b.Cleanup(func() {
 		_ = db.Close()
 		_ = os.Remove(path)
-		_ = os.Remove(path + ".index")
 	})
 	key := benchmarkKeys(1)[0]
 	value := bytes.Repeat([]byte{'v'}, benchmarkValueSize)
 	return db, key, value
 }
 
-func createBenchmarkFixture(b *testing.B, count int, withSnapshot bool) string {
+func createBenchmarkFixture(b *testing.B, count int) string {
 	b.Helper()
 	dir := b.TempDir()
 	path := filepath.Join(dir, "benchmark.log")
@@ -263,15 +238,6 @@ func createBenchmarkFixture(b *testing.B, count int, withSnapshot bool) string {
 	}
 	if err := log.close(); err != nil {
 		b.Fatal(err)
-	}
-	if withSnapshot {
-		db, err := Open(path)
-		if err != nil {
-			b.Fatal(err)
-		}
-		if err := db.Close(); err != nil {
-			b.Fatal(err)
-		}
 	}
 	return path
 }
