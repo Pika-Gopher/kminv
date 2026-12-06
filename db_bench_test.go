@@ -3,7 +3,6 @@ package kminv
 import (
 	"bytes"
 	"fmt"
-	"os"
 	"path/filepath"
 	"runtime"
 	"testing"
@@ -160,9 +159,6 @@ func BenchmarkDBIndexHeapPerKey(b *testing.B) {
 			}
 			b.ReportMetric(float64(delta)/float64(count), "heap-bytes/key")
 			b.ReportMetric(float64(len(db.index)), "index-keys")
-			b.Cleanup(func() {
-				_ = os.Remove(path)
-			})
 			b.StartTimer()
 			for i := 0; i < b.N; i++ {
 				runtime.KeepAlive(hold)
@@ -175,9 +171,6 @@ func BenchmarkDBOpen(b *testing.B) {
 	for _, count := range []int{1_000, 10_000, 100_000} {
 		b.Run(fmt.Sprintf("%d-keys", count), func(b *testing.B) {
 			path := createBenchmarkFixture(b, count)
-			b.Cleanup(func() {
-				_ = os.Remove(path)
-			})
 
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
@@ -204,7 +197,6 @@ func openBenchmarkDB(b *testing.B, count int) (*DB, []byte, []byte) {
 	}
 	b.Cleanup(func() {
 		_ = db.Close()
-		_ = os.Remove(path)
 	})
 	key := benchmarkKeys(1)[0]
 	value := bytes.Repeat([]byte{'v'}, benchmarkValueSize)

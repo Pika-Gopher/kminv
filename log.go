@@ -13,8 +13,17 @@ const (
 	logMagic      = "MINIKVDB"
 )
 
+type storageFile interface {
+	ReadAt(p []byte, off int64) (int, error)
+	WriteAt(p []byte, off int64) (int, error)
+	Stat() (os.FileInfo, error)
+	Sync() error
+	Truncate(size int64) error
+	Close() error
+}
+
 type logFile struct {
-	file *os.File
+	file storageFile
 	path string
 }
 
@@ -35,9 +44,14 @@ func openLog(path string) (*logFile, error) {
 		header := make([]byte, logHeaderSize)
 		copy(header[:8], logMagic)
 		binary.BigEndian.PutUint32(header[8:], logVersion)
-		if _, err := file.Write(header); err != nil {
+		n, err := file.WriteAt(header, 0)
+		if err != nil {
 			_ = file.Close()
 			return nil, fmt.Errorf("write log header %q: %w", path, err)
+		}
+		if n != len(header) {
+			_ = file.Close()
+			return nil, fmt.Errorf("write log header %q: short write: wrote %d of %d bytes", path, n, len(header))
 		}
 		if err := file.Sync(); err != nil {
 			_ = file.Close()
