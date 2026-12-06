@@ -9,6 +9,7 @@ import (
 
 type DB struct {
 	log   *logFile
+	lock  *fileLock
 	index map[string]int64
 
 	mu     sync.Mutex
@@ -18,23 +19,33 @@ type DB struct {
 	syncLog     func() error
 	truncateLog func(int64) error
 	closeLog    func() error
+	releaseLock	func() error
 }
 
 func Open(path string) (*DB, error) {
+	lock, err := acquireFileLock(path + ".lock")
+	if err != nil {
+		return nil, fmt.Errorf("open database: %w", err)
+	}
+
 	log, err := openLog(path)
 	if err != nil {
+		_ = lock.release()
 		return nil, fmt.Errorf("open database: %w", err)
 	}
 
 	db := &DB{
 		log:         log,
+		lock:        lock,
 		index:       make(map[string]int64),
 		syncLog:     log.sync,
 		truncateLog: log.truncate,
 		closeLog:    log.close,
+		releaseLock: lock.release,
 	}
 	if err := db.recover(); err != nil {
 		_ = log.close()
+		_ = lock.release()
 		return nil, fmt.Errorf("recover database: %w", err)
 	}
 	return db, nil
@@ -48,7 +59,12 @@ func (db *DB) Close() error {
 		return nil
 	}
 	db.closed = true
-	return db.closeLog()
+	closeErr := db.closeLog()
+	var unlockErr error
+	if db.releaseLock != nil {
+		unlockErr = db.releaseLock()
+	}
+	return errors.Join(closeErr, unlockErr)
 }
 
 func (db *DB) Get(key []byte) ([]byte, bool, error) {
