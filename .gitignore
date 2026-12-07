@@ -1,3 +1,4 @@
 *.kv
 *.kv.lock
 /dist
+bench_*.txt
