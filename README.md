@@ -188,12 +188,14 @@ and platform.
 The benchmark suite is in [db_bench_test.go](./db_bench_test.go). Run it with:
 
 ```text
-go test -run='^$' -bench='.' -benchmem -count=6 .
+go test -run='^$' -bench='.' -benchmem -count=6 -timeout=0 .
 ```
 
-The measurements below were captured on `windows/amd64` with a `13th Gen Intel(R) Core(TM) i7-13700HX` using `-count=6` (16-byte keys, 256-byte values unless noted). They are reproducible local baselines, not universal performance guarantees.
+All measurements below were captured on a `13th Gen Intel(R) Core(TM) i7-13700HX`
+using `-count=6` (16-byte keys, 256-byte values unless noted). They are
+reproducible local baselines, not universal performance guarantees.
 
-### V1.1.0 vs. V2.0.0 core operations
+### V1.1.0 vs. V2.0.0 core operations (`windows/amd64`)
 
 | Benchmark | V1.1.0 Baseline (`-count=3`) | V2.0.0 (`-count=6`) |
 |---|---|---|
@@ -207,7 +209,7 @@ The measurements below were captured on `windows/amd64` with a `13th Gen Intel(R
 | `BenchmarkDBOpen` (10k keys) | 362–390 ms/op; 8.17 MB/op; 70,121 allocs/op | 8.27–13.07 ms/op; 3.89 MB/op; 30,116 allocs/op |
 | `BenchmarkDBOpen` (100k keys) | 3.42–3.65 s/op; 79.9 MB/op; 700,710 allocs/op | 43.91–109.08 ms/op; 35.95 MB/op; 300,590 allocs/op |
 
-### V2.0.0 compaction & workload suite
+### V2.0.0 compaction & workload suite (`windows/amd64`)
 
 | Benchmark | Observed result (`-count=6`) |
 |---|---|
@@ -226,6 +228,36 @@ The measurements below were captured on `windows/amd64` with a `13th Gen Intel(R
 the ~500 µs monotonic clock resolution causes ~3 µs individual `Get()` samples
 in `BenchmarkDBMixedWorkload` to report `0 p50-us`/`0 p95-us`, while synchronous
 writes appear cleanly in `p99-us`.
+
+### V2.0.0 Linux baseline (`linux/amd64`, WSL2 ext4)
+
+Captured on native WSL2 ext4 (`-count=6`) to provide nanosecond `clock_gettime`
+percentile resolution and serve as the `benchstat` baseline for V2.1.0+:
+
+| Benchmark | Observed result (`-count=6`) |
+|---|---|
+| `BenchmarkDBSet` | 0.77–1.38 ms/op; 1,024–1,027 B/op; 6 allocs/op |
+| `BenchmarkDBGetExisting` | 0.51–0.65 µs/op; 592 B/op; 3 allocs/op |
+| `BenchmarkDBGetMissing` | 23.81–28.47 ns/op; 0 B/op; 0 allocs/op |
+| `BenchmarkDBDeleteExisting` | 0.90–1.42 ms/op; 480 B/op; 4 allocs/op |
+| `BenchmarkDBGetScaling` (1k / 10k / 100k keys) | 0.63–0.76 / 0.71–0.86 / 0.67–0.92 µs/op; 592 B/op; 3 allocs/op |
+| `BenchmarkDBGetValueSizes` (64 B: 1k / 10k / 100k) | 0.57–0.73 / 0.52–0.67 / 0.57–0.68 µs/op; 192 B/op; 3 allocs/op |
+| `BenchmarkDBGetValueSizes` (4 KB: 1k / 10k / 100k) | 3.52–4.16 / 3.39–4.03 / 2.68–4.13 µs/op; 8,976 B/op; 3 allocs/op |
+| `BenchmarkDBIndexHeapPerKey` (1k / 10k / 100k keys) | ~68.0 / ~59.8 / ~51.0 B/key |
+| `BenchmarkDBOpen` (1k / 10k / 100k keys) | 0.35–0.59 ms / 4.52–6.39 ms / 44.24–61.77 ms |
+| `BenchmarkDBOpenDeadBytesSweep` (10k live: 0% / 50% / 80% dead) | 4.67–6.52 ms (2.76 MB) / 9.73–12.71 ms (5.51 MB) / 20.51–30.79 ms (13.78 MB) |
+| `BenchmarkDBOverwriteHotKeyChurn` (`Open()`, before → after compact) | 3.57–4.18 ms (3.03 MB, 90.9% bloat) → 0.44–0.54 ms (0.28 MB, 0% bloat) |
+| `BenchmarkDBDeleteHeavyOpen` (80% deleted, before → after compact) | 4.51–6.71 ms (3.01 MB, 81.7% bloat) → 0.80–1.01 ms (0.55 MB, 0% bloat) |
+| `BenchmarkDBMixedWorkload` (80r/20w uniform) | 182–329 µs/op; p50 1.50–1.90 µs; p95 1.02–1.89 ms; p99 1.56–4.24 ms |
+| `BenchmarkDBMixedWorkload` (80r/20w zipf) | 177–289 µs/op; p50 1.29–1.54 µs; p95 0.99–1.70 ms; p99 1.59–3.68 ms |
+| `BenchmarkDBMixedWorkload` (95r/5w uniform) | 53–101 µs/op; p50 0.83–1.03 µs; p95 444–590 µs; p99 1.29–2.82 ms |
+| `BenchmarkDBMixedWorkload` (95r/5w zipf) | 54–83 µs/op; p50 0.64–0.84 µs; p95 394–562 µs; p99 1.30–2.15 ms |
+| `BenchmarkDBCompact` (10k / 50k / 100k live, 50% bloat) | 16.32–18.96 ms (2.76 MB) / 83.77–107.32 ms (13.78 MB) / 160.55–188.80 ms (27.56 MB reclaimed) |
+
+On Linux (WSL2), page-cache `Get()` lookups drop below 1 µs across 1k–100k keys
+and `Compact()` runs ~3.2x faster than on Windows, while synchronous `Set()` and
+`Delete()` latencies (~0.77–1.42 ms) reflect WSL2 virtual-disk (`.vhdx`)
+`fsync` overhead.
 
 ## Design documentation
 

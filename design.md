@@ -482,7 +482,7 @@ Recovery never scans arbitrary bytes looking for a next record.
 ### 10.1 Execution protocol
 
 1. Acquire `db.mu` (reject if closed or in `failed` state).
-2. Create `<log path>.compact` (`O_RDWR | O_CREATE | O_TRUNC`) and write the 12-byte log header via a 128 KB `bufio.Writer`.
+2. Create `<log path>.compact` (`O_RDWR | O_CREATE | O_TRUNC`) and write the 128-byte-buffered 12-byte log header via a 128 KB `bufio.Writer`.
 3. Iterate `db.index`, reading each live record via `readRecordAt(offset, size)`, verifying its CRC-32, `OpSet`, and key match, writing the raw validated frame to `<log path>.compact`, and recording its new packed `(writeOffset, size)` in `newIndex`.
 4. Flush the writer, call `Sync()` on `<log path>.compact`, and close it.
 5. Atomically publish `<log path>.compact` over `<log path>`:
@@ -564,12 +564,12 @@ Correctness is verified under standard runs and `go test -race ./...`:
 Run with:
 
 ```
-go test -run='^$' -bench='.' -benchmem -count=6 .
+go test -run='^$' -bench='.' -benchmem -count=6 -timeout=0 .
 ```
 
 The suite uses `for b.Loop()` (Go 1.24+) and reports `MB-disk`, `%-bloat`, `MB-reclaimed`, `heap-bytes/key`, and `p50/p95/p99-us` via `b.ReportMetric`.
 
-**V2.0.0 observed results** (`windows/amd64`, `13th Gen Intel(R) Core(TM) i7-13700HX`, `-count=6`, 16-byte keys, 256-byte values unless noted):
+**V1.1.0 vs. V2.0.0 observed results** (`windows/amd64`, `13th Gen Intel(R) Core(TM) i7-13700HX`, `-count=6`, 16-byte keys, 256-byte values unless noted):
 
 | Benchmark | V1.1.0 Baseline | V2.0.0 (`-count=6`) |
 |---|---|---|
@@ -586,6 +586,26 @@ The suite uses `for b.Loop()` (Go 1.24+) and reports `MB-disk`, `%-bloat`, `MB-r
 | `BenchmarkDBOverwriteHotKeyChurn` (`Open`, before → after) | — | 7.96–11.35 ms (3.03 MB, 90.9% bloat) → 1.37–1.63 ms (0.28 MB, 0% bloat) |
 | `BenchmarkDBDeleteHeavyOpen` (`Open`, before → after) | — | 4.82–14.16 ms (3.01 MB, 81.7% bloat) → 0.82–0.95 ms (0.55 MB, 0% bloat) |
 | `BenchmarkDBCompact` (10k / 50k / 100k live, 50% bloat) | — | 61–68 ms (2.76 MB) / 255–304 ms (13.78 MB) / 533–603 ms (27.56 MB reclaimed) |
+
+**V2.0.0 Linux baseline** (`linux/amd64` on WSL2 ext4, `13th Gen Intel(R) Core(TM) i7-13700HX`, `-count=6`; recorded for nanosecond `clock_gettime` percentile accuracy and V2.1.0+ `benchstat` diffs):
+
+| Benchmark | V2.0.0 Linux/WSL2 (`-count=6`) |
+|---|---|
+| `BenchmarkDBSet` | 0.77–1.38 ms/op; 1,024–1,027 B/op; 6 allocs |
+| `BenchmarkDBGetExisting` | 0.51–0.65 µs/op; 592 B/op; 3 allocs |
+| `BenchmarkDBGetMissing` | 23.81–28.47 ns/op; 0 B/op; 0 allocs |
+| `BenchmarkDBDeleteExisting` | 0.90–1.42 ms/op; 480 B/op; 4 allocs |
+| `BenchmarkDBGetScaling` (1k / 10k / 100k) | 0.63–0.76 / 0.71–0.86 / 0.67–0.92 µs |
+| `BenchmarkDBGetValueSizes` (64 B: 1k / 10k / 100k) | 0.57–0.73 / 0.52–0.67 / 0.57–0.68 µs; 192 B/op; 3 allocs |
+| `BenchmarkDBGetValueSizes` (4 KB: 1k / 10k / 100k) | 3.52–4.16 / 3.39–4.03 / 2.68–4.13 µs; 8,976 B/op; 3 allocs |
+| `BenchmarkDBIndexHeapPerKey` (1k / 10k / 100k) | ~68.0 / ~59.8 / ~51.0 B/key |
+| `BenchmarkDBOpen` (1k / 10k / 100k keys) | 0.35–0.59 ms / 4.52–6.39 ms / 44.24–61.77 ms |
+| `BenchmarkDBOpenDeadBytesSweep` (0% / 50% / 80% dead) | 4.67–6.52 ms / 9.73–12.71 ms / 20.51–30.79 ms |
+| `BenchmarkDBOverwriteHotKeyChurn` (`Open`, before → after) | 3.57–4.18 ms (3.03 MB, 90.9% bloat) → 0.44–0.54 ms (0.28 MB, 0% bloat) |
+| `BenchmarkDBDeleteHeavyOpen` (`Open`, before → after) | 4.51–6.71 ms (3.01 MB, 81.7% bloat) → 0.80–1.01 ms (0.55 MB, 0% bloat) |
+| `BenchmarkDBMixedWorkload` (80r/20w uniform / zipf) | p50 1.50–1.90 µs, p95 1.02–1.89 ms, p99 1.56–4.24 ms / p50 1.29–1.54 µs, p95 0.99–1.70 ms, p99 1.59–3.68 ms |
+| `BenchmarkDBMixedWorkload` (95r/5w uniform / zipf) | p50 0.83–1.03 µs, p95 444–590 µs, p99 1.29–2.82 ms / p50 0.64–0.84 µs, p95 394–562 µs, p99 1.30–2.15 ms |
+| `BenchmarkDBCompact` (10k / 50k / 100k live, 50% bloat) | 16–19 ms (2.76 MB) / 84–107 ms (13.78 MB) / 161–189 ms (27.56 MB reclaimed) |
 
 ## 16. Implementation Summary
 
@@ -606,7 +626,7 @@ The suite uses `for b.Loop()` (Go 1.24+) and reports `MB-disk`, `%-bloat`, `MB-r
 * Added `storageFS` (`fs.go`, `fs_unix.go`, `fs_windows.go`) and crash-safe synchronous `Compact()` (`compact.go`) with orphan `.compact` cleanup and full crash-state matrix coverage (`compact_test.go`).
 * Added `TestVerifiableRecoveryMatrix` (`verifiable_recovery_test.go`), testing 30 seeded differential crash cases across mutation and compaction fault points.
 * Added `DB.Stats()`, `Stats.Sub()`, and CLI `COMPACT` / `STATS` commands.
-* Migrated `db_bench_test.go` to `b.Loop()` with workload-driven compaction, bloat-sweep, and mixed Zipfian benchmarks.
+* Migrated `db_bench_test.go` to `b.Loop()` with workload-driven compaction, bloat-sweep, and mixed Zipfian benchmarks across Windows and Linux (WSL2).
 
 ## 17. Repository Structure
 
@@ -649,10 +669,10 @@ kminv/
 
 ## 18. Design Risks and Trade-offs
 
-* **Stop-the-world compaction (V2.0.0):** `Compact()` holds `db.mu` for the duration of the rewrite (533–603 ms for 100k live keys). **Decision:** Establish crash-safe compaction and verifiable recovery first; V2.1.0 will introduce paced online pre-copy + delta catch-up compaction.
+* **Stop-the-world compaction (V2.0.0):** `Compact()` holds `db.mu` for the duration of the rewrite (533–603 ms on Windows, 161–189 ms on Linux/WSL2 for 100k live keys). **Decision:** Establish crash-safe compaction and verifiable recovery first; V2.1.0 will introduce paced online pre-copy + delta catch-up compaction.
 * **Single mutex:** Holding `db.mu` across reads and writes keeps concurrency simple and race-free. **Decision:** Upgrade to `sync.RWMutex` for parallel `Get()` in V2.1.0.
-* **Synchronous writes:** Calling `File.Sync` per mutation limits write throughput (~0.11–0.26 ms/op) in exchange for a clear durability boundary.
-* **Disk read per lookup:** Keeping values out of RAM holds index memory to ~51.0 B/key at 100k keys while 1-syscall `Get()` keeps lookups at ~3 µs from OS page cache.
+* **Synchronous writes:** Calling `File.Sync` per mutation limits write throughput (~0.11–0.26 ms/op on native Windows; ~0.77–1.42 ms/op on WSL2 `.vhdx`) in exchange for a clear durability boundary.
+* **Disk read per lookup:** Keeping values out of RAM holds index memory to ~51.0 B/key at 100k keys while 1-syscall `Get()` keeps lookups at ~3 µs on Windows and ~0.5–0.9 µs on Linux from the OS page cache.
 * **Local-filesystem locking and directory durability:** OS file locking (`flock` / `LockFileEx`) is reliable on local filesystems but not guaranteed across NFS/SMB. Parent-directory syncing is performed during Unix compaction replacement, not initial file creation.
 
 ## 19. Definition of Done for V2.0.0
@@ -662,7 +682,7 @@ kminv/
 * [x] Synchronous crash-safe `Compact()` with atomic cross-OS publish, orphan `.compact` cleanup on `Open()`, and full crash-state matrix tests.
 * [x] `storageFS` seam and `TestVerifiableRecoveryMatrix` passing all 30 seeded crash scenarios under `-race`.
 * [x] Zero-I/O `DB.Stats()`, `Stats.Sub()`, and CLI `COMPACT` / `STATS` commands with test coverage.
-* [x] Workload-driven benchmark suite (`b.Loop()`, `-count=6`) validating V1.1.0 → V2.0.0 deltas.
+* [x] Workload-driven benchmark suite (`b.Loop()`, `-count=6`) validating V1.1.0 → V2.0.0 deltas on Windows plus a Linux/WSL2 baseline for V2.1.0+.
 * [x] `go test -race ./...` passes and cross-OS builds (`linux/amd64`, `darwin/arm64`, `darwin/amd64`, `windows/amd64`) succeed.
 
 ## 20. Final Design Summary
