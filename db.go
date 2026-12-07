@@ -31,6 +31,10 @@ type DB struct {
 	lastBytesBeforeCompact int64
 	lastBytesAfterCompact  int64
 
+	gets    int64
+	sets    int64
+	deletes int64
+	
 	mu     sync.Mutex
 	closed bool
 	failed error
@@ -113,6 +117,7 @@ func (db *DB) Get(key []byte) ([]byte, bool, error) {
 
 	entry, ok := db.index[string(key)]
 	if !ok {
+		db.gets++
 		return nil, false, nil
 	}
 	offset, size := unpackIndexEntry(entry)
@@ -132,6 +137,7 @@ func (db *DB) Get(key []byte) ([]byte, bool, error) {
 		return nil, false, fmt.Errorf("indexed record at offset %d has a different key", offset)
 	}
 
+	db.gets++
 	return record.Value, true, nil
 }
 
@@ -187,6 +193,7 @@ func (db *DB) Set(key, value []byte) error {
 	db.index[k] = entry
 	db.liveBytes += int64(entrySize)
 	db.fileSize = offset + int64(len(data))
+	db.sets++
 	return nil
 }
 
@@ -213,6 +220,7 @@ func (db *DB) Delete(key []byte) error {
 	k := string(record.Key)
 	oldEntry, ok := db.index[k]
 	if !ok {
+		db.deletes++
 		return nil
 	}
 
@@ -234,6 +242,7 @@ func (db *DB) Delete(key []byte) error {
 	db.liveBytes -= int64(oldSize)
 	delete(db.index, k)
 	db.fileSize = offset + int64(len(data))
+	db.deletes++
 	return nil
 }
 
