@@ -8,11 +8,13 @@ import (
 	"io"
 	"sync"
 	"time"
+	"os"
 )
 
 const recoveryBufSize = 128 * 1024
 
 type DB struct {
+	fs    storageFS
 	log   *logFile
 	lock  *fileLock
 	index map[string]uint64
@@ -23,6 +25,11 @@ type DB struct {
 	recoveryDuration       time.Duration
 	recoveryRecordsScanned int64
 	recoveryBytesTruncated int64
+
+	compactionsCompleted   int64
+	lastCompactionDuration time.Duration
+	lastBytesBeforeCompact int64
+	lastBytesAfterCompact  int64
 
 	mu     sync.Mutex
 	closed bool
@@ -35,32 +42,46 @@ type DB struct {
 }
 
 func Open(path string) (*DB, error) {
+	return openWithFS(osStorageFS{}, path)
+}
+
+func openWithFS(fs storageFS, path string) (*DB, error) {
 	lock, err := acquireFileLock(path + ".lock")
 	if err != nil {
 		return nil, fmt.Errorf("open database: %w", err)
 	}
 
-	log, err := openLog(path)
+	if err := fs.Remove(path + ".compact"); err != nil && !errors.Is(err, os.ErrNotExist) {
+		_ = lock.release()
+		return nil, fmt.Errorf("open database: remove orphan compact file: %w", err)
+	}
+
+	log, err := openLogWithFS(fs, path)
 	if err != nil {
 		_ = lock.release()
 		return nil, fmt.Errorf("open database: %w", err)
 	}
 
 	db := &DB{
-		log:         log,
+		fs:          fs,
 		lock:        lock,
 		index:       make(map[string]uint64),
-		syncLog:     log.sync,
-		truncateLog: log.truncate,
-		closeLog:    log.close,
 		releaseLock: lock.release,
 	}
+	db.setLog(log)
 	if err := db.recover(); err != nil {
 		_ = log.close()
 		_ = lock.release()
 		return nil, fmt.Errorf("recover database: %w", err)
 	}
 	return db, nil
+}
+
+func (db *DB) setLog(log *logFile) {
+	db.log = log
+	db.syncLog = log.sync
+	db.truncateLog = log.truncate
+	db.closeLog = log.close
 }
 
 func (db *DB) Close() error {

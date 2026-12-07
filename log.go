@@ -28,7 +28,11 @@ type logFile struct {
 }
 
 func openLog(path string) (*logFile, error) {
-	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o644)
+	return openLogWithFS(osStorageFS{}, path)
+}
+
+func openLogWithFS(fs storageFS, path string) (*logFile, error) {
+	file, err := fs.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o644)
 	if err != nil {
 		return nil, fmt.Errorf("open log %q: %w", path, err)
 	}
