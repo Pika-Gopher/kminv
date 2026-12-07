@@ -8,12 +8,15 @@ import (
 	"strings"
 
 	"github.com/peterh/liner"
+	"kminv"
 )
 
 type database interface {
 	Set([]byte, []byte) error
 	Get([]byte) ([]byte, bool, error)
 	Delete([]byte) error
+	Compact() error
+	Stats() kminv.Stats
 	Close() error
 }
 
@@ -132,6 +135,10 @@ func executeCommand(db database, output io.Writer, line string) (bool, error) {
 		return false, deleteCommand(db, output, args)
 	case "HAS":
 		return false, hasCommand(db, output, args)
+	case "COMPACT":
+		return false, compactCommand(db, output, args)
+	case "STATS":
+		return false, statsCommand(db, output, args)
 	default:
 		return false, fmt.Errorf("unknown command %q; type HELP for available commands", args[0])
 	}
@@ -177,6 +184,8 @@ func writeHelp(output io.Writer) error {
 		"  GET <key>           Display a value\n",
 		"  DELETE <key>        Delete a key\n",
 		"  HAS <key>           Check whether a key exists\n",
+		"  COMPACT             Compact the log to reclaim dead space\n",
+		"  STATS               Display storage and operation statistics\n",
 		"  HELP                Show this help message\n",
 		"  EXIT                Close the database and exit\n",
 		"  QUIT                Close the database and exit\n",
@@ -234,6 +243,51 @@ func hasCommand(db database, output io.Writer, args []string) error {
 		return fmt.Errorf("HAS failed: %w", err)
 	}
 	_, err = fmt.Fprintln(output, ok)
+	return err
+}
+
+func compactCommand(db database, output io.Writer, args []string) error {
+	if len(args) != 1 {
+		return fmt.Errorf("COMPACT takes no arguments")
+	}
+	if err := db.Compact(); err != nil {
+		return fmt.Errorf("COMPACT failed: %w", err)
+	}
+	s := db.Stats()
+	_, err := fmt.Fprintf(output, "Compacted: %d B -> %d B in %s\n",
+		s.LastBytesBeforeCompact, s.LastBytesAfterCompact, s.LastCompactionDuration)
+	return err
+}
+
+func statsCommand(db database, output io.Writer, args []string) error {
+	if len(args) != 1 {
+		return fmt.Errorf("STATS takes no arguments")
+	}
+	s := db.Stats()
+	_, err := fmt.Fprintf(output,
+		"Live keys:    %d\n"+
+			"File size:    %d B\n"+
+			"Live bytes:   %d B\n"+
+			"Dead bytes:   %d B (%.1f%% bloat)\n"+
+			"Recovery:     %d records, %d B truncated in %s\n"+
+			"Compactions:  %d (last: %d B -> %d B in %s)\n"+
+			"Operations:   %d gets, %d sets, %d deletes\n",
+		s.LiveKeys,
+		s.FileSizeBytes,
+		s.LiveBytes,
+		s.DeadBytes,
+		s.BloatRatio*100,
+		s.RecoveryRecordsScanned,
+		s.RecoveryBytesTruncated,
+		s.RecoveryDuration,
+		s.CompactionsCompleted,
+		s.LastBytesBeforeCompact,
+		s.LastBytesAfterCompact,
+		s.LastCompactionDuration,
+		s.Gets,
+		s.Sets,
+		s.Deletes,
+	)
 	return err
 }
 

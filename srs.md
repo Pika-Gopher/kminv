@@ -1,199 +1,222 @@
-# kminv — Software Requirements Specification & Feature Roadmap
+# kminv — Version 2 Detailed Specifications (V2.0.0 – V2.2.0)
 
-**Target Versions:** V1.1.0 (Hardening & Simplification) → V2.0.0 (Storage Capabilities)  
-**Language:** Go  
-**Project Type:** Persistent, embedded key-value database engine
-
----
-
-## Project Goal
-
-Build a persistent embedded key-value database in Go, focused on reliable storage, crash-safe recovery, and measurable, evidence-based performance.
-
-**Proposed V2 identity:** A persistent key-value store with crash-safe storage reclamation, verifiable recovery, and workload-driven performance analysis.
+**Applies to:** `v2.0.0`, `v2.1.0`, `v2.2.0`  
+**Baseline:** `v1.1.0`  
+**Detailed Roadmap Context:** See `roadmap.md`
 
 ---
 
-# V1.1.0 — Reliability, Hardening, and Simplification
+# Part 1: V2.0.0 — Core Compaction, Fast Recovery & Verifiable Durability
 
-**Goal:** Simplify the engine by removing unvalidated complexity, harden failure handling, and enforce single-instance safety before introducing V2 compaction.
+## 1.1 Bit-Packed `uint64` Index & 1-Syscall `Get()`
 
-### 1. Remove Index Snapshots (Evidence-Based Simplification)
-- **Rationale:** V1 baseline benchmarks demonstrated that opening with a snapshot is ~3x slower than a cold log replay across all tested scales (e.g., 3.77–4.22 s vs. 1.24–1.34 s at 100,000 keys) because full-log validation plus snapshot verification duplicates work.
-- Remove `.index` snapshot serialization, loading, and fallback paths (`snapshot.go`, `snapshot_test.go`).
-- Remove snapshot-only platform helpers (`snapshot_replace_*.go`, `snapshot_dirsync_*.go`) until atomic file replacement is needed for V2 compaction.
-- Simplify `Open()` to always perform sequential authoritative log validation and index reconstruction.
-- Simplify `Close()` to mark the instance closed and close the log file without sidecar persistence.
-- Update benchmarks to measure cold `Open()` directly across key counts.
+### Requirements
+* Replace `map[string]int64` with `map[string]uint64` using bit-packing:
+  * **Lower 21 bits:** Physical record size in bytes (`17 + key_length + value_length`). Because the maximum physical record size is $1,049,617 < 2^{21}$ ($2,097,152$), every valid record fits without overflow.
+  * **Upper 43 bits:** Byte offset in `data.log`, supporting log sizes up to $2^{43}$ bytes (8 TiB).
+* Helper functions `packIndexEntry(offset int64, size uint32) (uint64, error)` and `unpackIndexEntry(v uint64) (offset int64, size uint32)` must validate bounds before packing and reject offsets $\ge 2^{43}$ or sizes $\ge 2^{21}$.
+* **`Get()` optimization:** Use the unpacked `offset` and `size` to read the complete record frame in a **single `ReadAt`** call, eliminating the separate `Stat()` and 4-byte length-prefix `ReadAt()` calls.
+* **Exact `liveBytes` accounting:** Maintain an in-memory `liveBytes int64` counter updated in $O(1)$ on every `Set`, `Delete`, `recover`, and `Compact`:
+  * On `Set` of a new key: `liveBytes += int64(newSize)`.
+  * On `Set` overwriting an existing key: `liveBytes += int64(newSize) - int64(oldSize)`.
+  * On `Delete` of an existing key: `liveBytes -= int64(oldSize)`.
+  * `deadBytes` is derived strictly as `(fileSize - headerSize) - liveBytes` so it cannot drift negative.
 
-### 2. Write Failure Handling
-- Audit the complete mutation sequence: validate, encode, append, sync, index update, and rollback.
-- Define explicit behavior when a write fails before or after bytes reach disk.
-- Prevent the database from continuing with potentially inconsistent in-memory state by transitioning to a terminal `failed` state whenever rollback cannot be confirmed.
-- Document ambiguous write outcomes, including when a `File.Sync` failure leaves valid bytes on disk that will be recovered on the next `Open()`.
+## 1.2 Buffered Sequential Startup Recovery (`recover()`)
 
-### 3. Fault-Injection Testing
-- Introduce internal testable seams around log file I/O (`Write`, `Sync`, `Truncate`, `Close`).
-- Test partial record writes and write errors.
-- Test synchronization failures.
-- Test truncation and rollback failures (verifying transition to the `failed` state).
-- Test interrupted writes followed by database reopening.
-- Verify that recovery produces the expected logical database state in all cases.
+### Requirements
+* Replace per-record `Stat()` and `ReadAt()` calls in `recover()` with a buffered sequential reader (`bufio.Reader`, e.g., 64 KB–256 KB buffer) starting at offset `12` (immediately after the validated header).
+* Preserve 100% of V1.1.0 recovery semantics:
+  * Advance `validEnd` strictly by each fully validated record's physical size.
+  * Truncate and `Sync()` only on a clearly incomplete final tail (partial 4-byte length prefix or valid declared length extending past EOF).
+  * Reject mid-log corruption, invalid checksums, unknown opcodes, and oversized/impossible record lengths without silently skipping bytes.
+* Record `RecoveryDuration`, `RecoveryRecordsScanned`, and `RecoveryBytesTruncated` during `Open()` for `Stats()`.
 
-### 4. Single-Instance Database Locking
-- Prevent multiple database instances or processes from opening and modifying the same database simultaneously.
-- Implement cross-process exclusive locking (e.g., `flock` on Unix, `LockFileEx` on Windows) paired with an in-process canonical-path guard.
-- Define lock acquisition order (before log read/repair in `Open()`) and release behavior (after log close in `Close()`, even on error).
-- Test concurrent open rejection (same-process and cross-process), normal shutdown release, and automatic release after abnormal process termination.
-- Document platform-specific locking limitations.
+## 1.3 Synchronous Crash-Safe Log Compaction (`Compact()`)
 
-### 5. Recovery Audit
-- Audit recovery behavior for partial length prefixes, incomplete final record bodies, complete corrupted records, and middle-of-log corruption.
-- Verify that incomplete tails are truncated to the exact last validated boundary and synced.
-- Verify that unrecoverable corruption always fails `Open()` without silently skipping bytes.
+### Public API
+```go
+func (db *DB) Compact() error
+```
 
-### 6. Release Verification
-- Run the full test suite and race detector (`go test -race ./...`) in a supported environment.
-- Verify builds across supported operating systems (`linux`, `windows`, `darwin`).
-- Ensure `design.md` and `README.md` accurately reflect actual V1.1.0 behavior, including the removal of snapshots.
-- Record known limitations and durability guarantees accurately.
+### Execution Protocol
+1. Hold `db.mu` (reject if closed or in `failed` state).
+2. Create `<log path>.compact` (truncating any leftover temp file), write the 12-byte header.
+3. Stream every live record referenced by `db.index` from `data.log` into `<log path>.compact` using buffered I/O, validating each record's CRC-32 and key match, and building `newIndex` with the new packed `(offset, size)` entries.
+4. Flush the buffer and call `Sync()` on `<log path>.compact`.
+5. Close `<log path>.compact`.
+6. **Atomic Publish:**
+   * **Unix (`linux`, `darwin`):** Rename `<log path>.compact` over `<log path>`, sync the parent directory, open the new `<log path>`, and close the old file handle.
+   * **Windows:** Close the active `<log path>` handle (while retaining `<log path>.lock`), atomically replace `<log path>` with `<log path>.compact` (e.g., `MoveFileEx` with `MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH`), and reopen `<log path>`.
+7. Swap `db.log`, `db.index = newIndex`, update `fileSize` and compaction stats, and release `db.mu`.
 
-**V1.1.0 exit criterion:** Index snapshots are removed, single-instance locking is enforced, failure behavior is explicit and fault-tested, and the database never silently continues in an uncertain state.
+### Crash-State Matrix (Must Be Enforced & Tested)
 
----
+| Crash / Failure Point | State on Disk | Required Behavior on Next `Open()` |
+|---|---|---|
+| Mid-write to `.compact` | Old `data.log` intact; partial `.compact` exists | Delete orphan `.compact`; recover intact `data.log`. |
+| `.compact` written, `Sync()` fails | Old `data.log` intact; unsynced `.compact` exists | Delete orphan `.compact`; recover intact `data.log`. |
+| `.compact` synced, `Rename` fails | Old `data.log` intact; valid `.compact` exists | Delete orphan `.compact`; recover intact `data.log`. Running DB remains usable if old handle is still open, or enters `failed` if active handle was already closed (Windows). |
+| `Rename` succeeds, `SyncDir` or reopen fails | New compacted `data.log` is in place | Running DB enters `failed` state; next `Open()` recovers the compacted `data.log` cleanly. |
+| Orphan `.compact` left from prior crash | `data.log` intact; stale `.compact` exists | `Open()` removes `<log path>.compact` after acquiring `<log path>.lock` and before returning. |
 
-# V2 — Storage Capabilities and Differentiation
+## 1.4 Verifiable Recovery (Model-Checked Crash Testing)
 
-**Goal:** Give kminv a meaningful differentiator through crash-safe compaction, verifiable recovery, and evidence-based performance analysis.
+### Requirements
+* Extend the internal `storageFile` seam into a `storageFS` interface covering `OpenFile`, `Rename`, `Remove`, and `SyncDir` so tests can deterministically inject faults or simulate abrupt crashes (dropping handles without `Close()`) at every mutation and compaction step.
+* Build a seeded, deterministic differential test harness (`TestVerifiableRecoveryMatrix`):
+  * **Driver:** Generates randomized sequences of `Set`, overwrite `Set`, empty-value `Set`, `Delete`, and `Compact` using a logged `math/rand/v2` seed.
+  * **Two-State Reference Oracle:**
+    * `committed map[string][]byte`: Ground truth after every operation returning `err == nil`.
+    * `inFlight *op`: The operation executing when a fault is triggered.
+  * **Post-Crash Verification:** Reopen the database cleanly and assert across all keys ever touched:
+    * Zero missing acknowledged keys, zero stale values, zero resurrected deleted keys.
+    * For ambiguous failures (e.g., valid record reached disk before both `Sync` and rollback `Truncate` failed), recovered state must equal **either** `committed` **or** `committed + inFlight`—never a corrupted or partial state.
+    * Subsequent mutations and `Compact()` on the reopened DB continue to match the oracle.
 
-## 1. Crash-Safe Log Compaction — Core Feature
-- Reclaim obsolete records created by overwrites and deletions.
-- Preserve only the latest live value for each key.
-- Rebuild the in-memory index using the new compacted record offsets.
-- Publish the compacted log safely using atomic replacement and directory synchronization where supported.
-- Define exact behavior if the process crashes at any stage during compaction.
-- Preserve the previous valid database until the compacted log is safely published.
-- Ensure the database can reopen cleanly after an interrupted compaction (including cleaning up orphaned temporary files).
-- Test repeated compaction and compaction of databases containing deleted, overwritten, and empty-value keys.
+## 1.5 Lightweight Storage Diagnostics (`Stats()`) & CLI
 
-**Success criterion:** Compaction reduces disk usage and startup replay time without losing acknowledged writes or producing an incorrect logical state.
+### Public API
+```go
+type Stats struct {
+    // Storage layout (instantaneous gauges)
+    LiveKeys      int
+    FileSizeBytes int64
+    LiveBytes     int64
+    DeadBytes     int64
+    BloatRatio    float64 // DeadBytes / (FileSizeBytes - HeaderSize); 0 if empty
 
-## 2. Verifiable Recovery — Core Differentiator
-- Build a systematic recovery test suite around injected failures.
-- Simulate crashes or failures at critical persistence and compaction stages.
-- Reopen the database after each simulated failure.
-- Compare the recovered state against an expected reference model.
-- Verify that all acknowledged operations remain present.
-- Verify that incomplete or unacknowledged operations follow the documented durability contract.
-- Detect missing, duplicated, stale, or incorrectly recovered values.
-- Document exactly which failure scenarios are tested and what guarantees they establish.
+    // Startup recovery (captured once at Open())
+    RecoveryDuration       time.Duration
+    RecoveryRecordsScanned int64
+    RecoveryBytesTruncated int64
 
-**Success criterion:** Recovery guarantees are demonstrated through repeatable, automated tests rather than documentation claims alone.
+    // Compaction metrics (cumulative + last run)
+    CompactionsCompleted   int64
+    LastCompactionDuration time.Duration
+    LastBytesBeforeCompact int64
+    LastBytesAfterCompact  int64
 
-## 3. Self-Measuring Storage Diagnostics
-Expose or report lightweight storage statistics, including:
-- Total log size (bytes).
-- Number of live keys.
-- Estimated obsolete-record space (bytes / ratio).
-- Number of records scanned during startup recovery.
-- Startup and recovery duration.
-- Disk usage before and after compaction.
+    // Operation counters (cumulative; diffable via Sub())
+    Gets    int64
+    Sets    int64
+    Deletes int64
+}
 
-Keep diagnostics simple. Do not introduce a monitoring server or a complex observability stack.
+func (db *DB) Stats() Stats
+func (s Stats) Sub(prev Stats) Stats
+```
 
-**Success criterion:** Users can observe storage overhead and measure the impact of compaction and recovery directly.
+### Semantics
+* `Stats()` returns an on-demand point-in-time value snapshot under `db.mu` with zero disk I/O and zero background goroutines.
+* `Sub(prev)` subtracts cumulative counters (`Gets`, `Sets`, `Deletes`, `CompactionsCompleted`) while preserving the newer snapshot's instantaneous gauges (`LiveKeys`, `FileSizeBytes`, `LiveBytes`, `DeadBytes`, `BloatRatio`).
+* **CLI (`cmd/kminv`):** Add `COMPACT` (runs `db.Compact()` and prints before/after size and duration) and `STATS` (prints formatted output of `db.Stats()`).
 
-## 4. Workload-Driven Benchmark Suite
-Create reproducible benchmarks for:
-- Exact-key reads and writes.
-- Missing-key lookups.
-- Repeated overwrites of existing keys.
-- Delete-heavy workloads.
-- Sequential and random keys.
-- Mixed read/write workloads.
-- Startup across different database sizes and fragmentation ratios.
-- Recovery after interrupted operations.
-- Disk usage and startup time before and after compaction.
+## 1.6 Workload-Driven Benchmark Suite
 
-Measure where practical:
-- Latency and throughput.
-- Allocations per operation.
-- Memory usage.
-- Startup and recovery time.
-- On-disk size.
-
-Publish baseline and post-compaction results. Avoid performance claims that are not supported by measurements.
-
-**Success criterion:** Every optimization has a measurable purpose and a reproducible result.
-
-## 5. Ordered Iteration, Range Queries, and Prefix Scans
-- Add an API for iterating through keys in bytewise lexicographic order.
-- Support bounded range queries.
-- Support prefix scans.
-- Define inclusive and exclusive boundaries.
-- Define ordering, limits, and behavior for empty or unbounded ranges.
-- Preserve correct behavior for arbitrary binary keys.
-- Define consistency behavior when reads overlap concurrent writes.
-
-Initially, evaluate a scan-and-sort implementation against adding an ordered index.
-
-**Success criterion:** The API has precise semantics and is covered by correctness tests and benchmarks.
-
-## 6. Ordered-Index Experiment
-- Compare the existing hash index against an ordered structure (e.g., B-tree).
-- Measure exact-key lookup performance.
-- Measure range and prefix query performance.
-- Measure memory usage, mutation overhead, and startup cost.
-- Keep the ordered index only if the measurements justify its added complexity.
-
-The hash index remains the default unless benchmark evidence supports changing the design.
-
-**Success criterion:** The data-structure choice is justified by workload measurements rather than assumptions.
-
-## 7. Documentation and Final Release
-- Document the storage format and core invariants.
-- Explain mutation durability and recovery behavior.
-- Document compaction and its crash-safety guarantees.
-- Publish reproducible benchmark results.
-- Explain the trade-offs of the hash index and optional ordered index.
-- Update the README with examples, limitations, and supported environments.
-- Keep the public API small and coherent.
-
-**Success criterion:** A developer can understand the architecture, run the tests and benchmarks, and verify the main reliability claims.
+### Requirements
+* Use `for b.Loop()` (Go 1.24+) and report storage-specific metrics via `b.ReportMetric` (`MB-disk`, `%-bloat`, `MB-reclaimed`, `p50-us`, `p95-us`, `p99-us`).
+* Include reproducible benchmarks for:
+  1. Exact-key `Get` / `Set` and missing-key `Get` across 1k, 10k, 100k keys (64 B and 4 KB values).
+  2. Overwrite-heavy hot-key churn (pre- vs. post-compaction disk size and `Open()` time).
+  3. Delete-heavy workloads (e.g., insert $N$, delete 80% of $N$, measure `Open()` before vs. after `Compact()`).
+  4. Mixed read/write workloads (80/20 and 95/5, uniform and Zipfian `rand.NewZipf`).
+  5. Cold `Open()` sweep at 0%, 50%, and 80% dead bytes.
+  6. `Compact()` latency, allocations, and reclamation across 10k, 50k, and 100k live keys.
+* Validate performance deltas against `v1.1.0` using `benchstat` with `-count=6` and publish the `goos/goarch/cpu` header.
 
 ---
 
-# Explicitly Out of Scope
+# Part 2: V2.1.0 — Heat-Packed Online Compaction & Concurrent Reads
 
-Do not add these merely to increase the feature count:
-- Index snapshots (removed in V1.1.0 after benchmarks showed ~3x startup regression; revisit only if V2 compaction proves insufficient and a true fast-path is justified).
-- SQL query engine.
-- Transactions spanning multiple keys.
-- Distributed replication.
-- Network server or client protocol.
-- LSM-tree architecture.
-- Background compaction.
-- Complex caching or eviction.
-- Authentication, users, or permissions.
-- Encryption.
-- Multiple competing storage engines.
-- A large plugin or configuration system.
-- Group commit or batch writes without a demonstrated need.
+## 2.1 Concurrent Read Path (`sync.RWMutex`)
+* Upgrade `db.mu` from `sync.Mutex` to `sync.RWMutex`.
+* `Get()` and `Stats()` acquire `RLock()`, allowing concurrent reads to execute in parallel via `ReadAt` without blocking each other.
+* `Set()`, `Delete()`, `Close()`, and compaction's snapshot/swap phases acquire the exclusive `Lock()`.
+* Verify zero data races under `go test -race ./...` with concurrent readers, writers, and compactors.
 
-These can be reconsidered only if a concrete requirement and measurable benefit justify them.
+## 2.2 Read-Heat Tracking (64 KB Lock-Free Count-Min Sketch)
+* Add a fixed-size Count-Min Sketch (e.g., 4 rows $\times$ 4,096 `atomic.Uint32` counters = 64 KB flat array, zero GC pointers, zero per-key RAM growth).
+* On every `Get()` hit, hash the key into 4 row indices and atomically increment each slot (100% lock-free under `RLock()`).
+* Apply periodic counter halving (decay) every $K$ reads (e.g., every 100,000 `Get()` calls) so formerly hot keys cool down as access patterns shift.
+* Estimate key heat via `min(row[0], row[1], row[2], row[3])`.
+
+## 2.3 Heat-Packed Online Pre-Copy + Delta Catch-Up Compaction
+
+### Execution Phases
+1. **Phase 1 — Snapshot (Exclusive `Lock()`, microseconds):**
+   * Clone `db.index` and record `cutoffOffset = db.fileSize`.
+   * Release `Lock()`.
+2. **Phase 2 — Heat-Sorted Paced Pre-Copy (No lock held):**
+   * Sort the cloned live entries by descending Count-Min Sketch heat score (hottest keys packed contiguously starting at offset `12`, cold keys at the back).
+   * Stream live records from `[12 .. cutoffOffset)` into `<log path>.compact` through a configurable token-bucket I/O pacer (e.g., default 50 MB/s) so compaction does not starve foreground NVMe queues.
+   * Normal `Get`, `Set`, and `Delete` continue concurrently, appending new mutations at offsets $\ge \text{cutoffOffset}$.
+   * Optionally apply best-effort OS page-cache bypass hints (`posix_fadvise(POSIX_FADV_DONTNEED)` on Linux; `FILE_FLAG_SEQUENTIAL_SCAN` on Windows; no-op elsewhere) on compaction file descriptors.
+3. **Phase 3 — Delta Catch-Up & Atomic Swap (Exclusive `Lock()`, milliseconds):**
+   * Sequentially scan `[cutoffOffset .. currentFileSize)` from `data.log`, copy all delta records onto the end of `<log path>.compact`, and reconcile `newIndex` (overwriting or deleting entries modified during Phase 2).
+   * `Sync()` `<log path>.compact`, atomically publish over `data.log`, swap `db.log` and `db.index`, and release `Lock()`.
+
+### Crash Safety
+* Identical on-disk crash contract to V2.0.0: `data.log` is untouched until the final atomic swap in Phase 3, and any interrupted `<log path>.compact` is deleted on the next `Open()`.
+
+## 2.4 Opt-In Bloat & Idle-Window Auto-Compaction
+
+### Public API
+```go
+type Option func(*options)
+
+type AutoCompactConfig struct {
+    MinFileSizeBytes int64         // Do not compact tiny files (e.g., default 4 MiB)
+    SoftBloatRatio   float64       // Trigger during idle window (e.g., default 0.30)
+    HardBloatRatio   float64       // Force immediately under load (e.g., default 0.70)
+    IdleWindow       time.Duration // Quiet time since last mutation (e.g., default 500ms)
+    CheckInterval    time.Duration // Poll interval (e.g., default 250ms)
+    MaxBytesPerSec   int64         // I/O pacer rate limit (0 = unlimited)
+    OnError          func(error)   // Callback for background compaction failures
+}
+
+func Open(path string, opts ...Option) (*DB, error)
+func WithAutoCompact(cfg AutoCompactConfig) Option
+```
+
+### Semantics
+* Manual-only compaction remains the default when `Open(path)` is called without options (zero background goroutines).
+* Track `lastMutationUnixNano` via `atomic.Int64`.
+* `Close()` cancels the scheduler's `context.Context` and waits on a `sync.WaitGroup` before closing the log and releasing `<log path>.lock`, preventing shutdown/swap races.
+
+## 2.5 V2.1.0 Verification & Zipfian Benchmarks
+* Add Zipfian (80/20 and 95/5) read-heavy benchmarks comparing:
+  * Parallel `Get()` scaling across 1, 2, 4, and 8 goroutines (`b.RunParallel`).
+  * Foreground `Get`/`Set` p99 latency during Stop-the-World vs. Online Pre-Copy + Paced compaction.
+  * Read latency / page-cache efficiency of heat-packed layout vs. random map-order compaction.
 
 ---
 
-# Recommended Implementation Order
+# Part 3: V2.2.0 — Ordered Queries & Index Architecture
 
-1. Remove index snapshots and simplify `Open()` / `Close()` (V1.1.0).
-2. Implement single-instance database locking and cross-process tests (V1.1.0).
-3. Audit write-failure handling and add fault-injection tests (V1.1.0).
-4. Complete the recovery audit and V1.1.0 release verification.
-5. Design the compaction protocol and its crash states before implementation (V2).
-6. Implement crash-safe compaction incrementally (V2).
-7. Add crash and recovery verification tests for every critical compaction stage (V2).
-8. Add lightweight storage diagnostics (V2).
-9. Expand the workload-driven benchmark suite and publish results (V2).
-10. Define and implement ordered-scan API semantics (V2).
-11. Experiment with an ordered index only if benchmarks justify the added complexity (V2).
+## 3.1 Ordered Iteration, Range Queries & Prefix Scans
+
+### Requirements
+* Add an API for bytewise lexicographic iteration over keys, supporting:
+  * Bounded range queries (`[start, end)` with explicit inclusive/exclusive boundary semantics).
+  * Prefix scans (`prefix []byte`).
+  * Optional result limits and clean behavior for empty or unbounded ranges.
+  * Full support for arbitrary binary keys (including null bytes).
+* Define explicit concurrency semantics when iteration overlaps concurrent `Set`/`Delete` calls (e.g., snapshot of matching keys captured under `RLock()`).
+* Implement a scan-and-sort baseline over the hash index first to establish exact semantics and comprehensive test coverage.
+
+## 3.2 Ordered-Index Experiment
+* Benchmark the existing bit-packed hash index against an ordered in-memory structure (e.g., B-tree) across:
+  * Exact-key `Get` / `Set` / `Delete` latency.
+  * Range and prefix scan latency across varying result sizes.
+  * Per-key heap memory usage and startup `Open()` cost.
+* Retain the hash index as the default unless benchmark evidence clearly justifies the added complexity of an ordered index.
+
+---
+
+# Cross-Cutting Acceptance Criteria (All V2 Releases)
+
+* `go test -race ./...` passes with zero race warnings.
+* Cross-OS builds succeed cleanly for `linux/amd64`, `darwin/arm64`, `darwin/amd64`, and `windows/amd64`.
+* Every new on-disk or crash-sensitive code path has deterministic fault-injection coverage verified by reopening the database.
+* All performance claims in `README.md` and `design.md` are backed by reproducible `benchstat` output.
