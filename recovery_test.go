@@ -46,11 +46,11 @@ func TestOpenRecoversMultipleSetRecords(t *testing.T) {
 	}
 	defer db.Close()
 
-	if got := db.index["one"]; got != offsets[0] {
-		t.Fatalf("index[one] = %d, want %d", got, offsets[0])
+	if got, _ := unpackIndexEntry(db.index["one"]); got != offsets[0] {
+		t.Fatalf("index[one] offset = %d, want %d", got, offsets[0])
 	}
-	if got := db.index["two"]; got != offsets[1] {
-		t.Fatalf("index[two] = %d, want %d", got, offsets[1])
+	if got, _ := unpackIndexEntry(db.index["two"]); got != offsets[1] {
+		t.Fatalf("index[two] offset = %d, want %d", got, offsets[1])
 	}
 }
 
@@ -68,8 +68,8 @@ func TestOpenRecoveryLatestSetWins(t *testing.T) {
 	}
 	defer db.Close()
 
-	if got := db.index["key"]; got != offsets[1] {
-		t.Fatalf("index[key] = %d, want latest offset %d", got, offsets[1])
+	if got, _ := unpackIndexEntry(db.index["key"]); got != offsets[1] {
+		t.Fatalf("index[key] offset = %d, want latest offset %d", got, offsets[1])
 	}
 }
 

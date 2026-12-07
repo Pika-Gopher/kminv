@@ -26,7 +26,8 @@ func BenchmarkDBSet(b *testing.B) {
 			b.Fatal(err)
 		}
 		previousEnd := info.Size()
-		previousOffset := db.index[string(key)]
+		previousEntry := db.index[string(key)]
+		previousLiveBytes := db.liveBytes
 		b.StartTimer()
 
 		if err := db.Set(key, value); err != nil {
@@ -41,7 +42,9 @@ func BenchmarkDBSet(b *testing.B) {
 		if err := db.log.sync(); err != nil {
 			b.Fatal(err)
 		}
-		db.index[string(key)] = previousOffset
+		db.index[string(key)] = previousEntry
+		db.liveBytes = previousLiveBytes
+		db.fileSize = previousEnd
 		b.StartTimer()
 	}
 }
@@ -94,7 +97,8 @@ func BenchmarkDBDeleteExisting(b *testing.B) {
 			b.Fatal(err)
 		}
 		previousEnd := info.Size()
-		previousOffset := db.index[string(key)]
+		previousEntry := db.index[string(key)]
+		previousLiveBytes := db.liveBytes
 		b.StartTimer()
 
 		if err := db.Delete(key); err != nil {
@@ -109,7 +113,9 @@ func BenchmarkDBDeleteExisting(b *testing.B) {
 		if err := db.log.sync(); err != nil {
 			b.Fatal(err)
 		}
-		db.index[string(key)] = previousOffset
+		db.index[string(key)] = previousEntry
+		db.liveBytes = previousLiveBytes
+		db.fileSize = previousEnd
 		b.StartTimer()
 	}
 }
