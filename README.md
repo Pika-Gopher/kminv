@@ -2,28 +2,32 @@
 
 kminv is a small embedded, single-instance Go key-value store. It accepts
 arbitrary byte-oriented keys and values, persists mutations in an append-only
-binary log, and keeps an in-memory key-to-record-offset index. V1.1.0 provides
-crash-tail recovery, authoritative-log validation, exclusive single-instance
-locking, and fault-injected write-failure hardening.
+binary log, and maintains a bit-packed in-memory hash index. V2.0.0 adds
+crash-safe synchronous log compaction, 1-syscall `Get()` lookups, buffered
+sequential startup recovery, lightweight `Stats()` diagnostics, and
+model-checked crash recovery tests.
 
 ## Features
 
 * Embedded Go package with no server process.
-
 * Enforced single-instance access via `<log path>.lock` (in-process guard plus
   OS exclusive file locking), returning `ErrDatabaseLocked` on concurrent opens.
-
 * Arbitrary `[]byte` keys and values, including empty and binary data.
-
 * Append-only durable log with IEEE CRC-32 checksummed records.
-
-* In-memory offset index; values remain in the log rather than the index.
-
-* Recovery that truncates only clearly incomplete final tails and rejects
-  complete or mid-log corruption.
-
+* Bit-packed `uint64` in-memory index (43-bit offset + 21-bit physical record
+  size), enabling single-`ReadAt` lookups and exact $O(1)$ live/dead byte
+  accounting without keeping values in RAM.
+* Buffered sequential startup recovery that truncates only clearly incomplete
+  final tails, removes orphan `.compact` files, and rejects mid-log or complete
+  corruption.
+* Crash-safe synchronous log compaction (`Compact()`) with atomic cross-OS log
+  replacement (`os.Rename` + directory sync on Unix; `MoveFileEx` with
+  `MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH` on Windows).
 * Explicit write-failure rollback with a terminal `failed` state when rollback
-  cannot be confirmed, verified by deterministic fault-injection tests.
+  cannot be confirmed, verified by deterministic fault-injection tests and a
+  seeded model-checked recovery matrix.
+* On-demand, zero-I/O storage and operation diagnostics via `Stats()` and
+  `Stats.Sub()`.
 
 ## Installation and usage
 
@@ -71,6 +75,13 @@ func main() {
 	if err := db.Delete([]byte("language")); err != nil {
 		log.Fatal(err)
 	}
+
+	if err := db.Compact(); err != nil {
+		log.Fatal(err)
+	}
+
+	s := db.Stats()
+	fmt.Printf("live=%d file=%dB bloat=%.1f%%\n", s.LiveKeys, s.FileSizeBytes, s.BloatRatio*100)
 }
 ```
 
@@ -91,59 +102,58 @@ go build -o ./kminv-cli ./cmd/kminv
 ```
 
 It opens the database once, displays a `kminv>` prompt, and supports `SET`,
-`GET`, `DELETE`, `HAS`, `HELP`, `EXIT`, and `QUIT`. Values are displayed as
-text; binary values are not guaranteed to be readable losslessly in the
-terminal. Quote arguments containing spaces, for example:
+`GET`, `DELETE`, `HAS`, `COMPACT`, `STATS`, `HELP`, `EXIT`, and `QUIT`. Values
+are displayed as text; binary values are not guaranteed to be readable losslessly
+in the terminal. Quote arguments containing spaces, for example:
 
 ```text
 SET greeting "hello world"
 ```
 
-`SET` and `DELETE` print `OK` on success. `GET` prints the value or `Key not found`; `HAS` prints `true` or `false`. Commands and surrounding whitespace
-are case-insensitive/ignored as appropriate. Invalid commands, invalid
-argument counts, and unterminated quotes print an error and return to the
-prompt. `EXIT`, `QUIT`, and EOF close the database before the process exits;
-input and shutdown errors are reported.
+`SET` and `DELETE` print `OK` on success. `GET` prints the value or
+`Key not found`; `HAS` prints `true` or `false`. `COMPACT` runs `db.Compact()`
+and prints before/after sizes and duration; `STATS` prints live keys, file size,
+live/dead bytes, bloat percentage, startup recovery stats, compaction history,
+and operation counters. Commands and surrounding whitespace are
+case-insensitive/ignored as appropriate. Invalid commands, invalid argument
+counts, and unterminated quotes print an error and return to the prompt. `EXIT`,
+`QUIT`, and EOF close the database before the process exits; input and shutdown
+errors are reported.
 
 ## Behavior and limitations
 
-* Keys are limited to 1,024 bytes.
-
-* Values are limited to 1 MiB.
-
+* Keys are limited to 1,024 bytes; values are limited to 1 MiB.
 * Empty keys, empty values, and binary bytes are supported.
-
-* The log is authoritative and is validated sequentially on startup to rebuild
-  the in-memory index. Index snapshots from V1.0 were removed in V1.1.0 after
-  baseline benchmarks showed they made `Open()` ~3x slower than direct replay.
-
-* Each successful mutation is appended and synchronized before the in-memory
-  index is updated.
-
+* The bit-packed `uint64` index supports log offsets up to $2^{43}$ bytes
+  (8 TiB) and physical record sizes up to $2^{21}$ bytes (2 MiB).
+* The log is authoritative and is validated sequentially on startup using a
+  128 KB buffered reader to rebuild the in-memory index.
+* Each successful mutation is appended and synchronized (`File.Sync`) before
+  the in-memory index is updated.
 * If a write or `File.Sync` fails, the database attempts to truncate back to
   the previous valid log end and sync the truncation. If rollback cannot be
   confirmed, the instance enters a terminal `failed` state and rejects further
-  `Get`, `Set`, and `Delete` calls until closed and reopened.
-
+  `Get`, `Set`, `Delete`, and `Compact` calls until closed and reopened.
 * **Ambiguous write outcomes:** If a complete, valid record reaches disk,
   `File.Sync` fails, and rollback truncation also fails, the caller receives an
   error and the instance enters `failed`, yet the valid record will be
   recovered on the next `Open()`. Treat any write error that triggers a failed
   state as outcome-unknown until reopened.
-
-* The append-only log grows when keys are overwritten or deleted; crash-safe
-  compaction and log reclamation are planned for V2.
-
+* Overwrites and deletes leave dead bytes in the append-only log until
+  `Compact()` is called. Compaction in V2.0.0 is synchronous and manual
+  (holding the database mutex); concurrent reads and paced online/auto
+  compaction are planned for V2.1.0.
+* If a crash interrupts compaction, any orphan `<log path>.compact` file is
+  removed automatically on the next `Open()` after acquiring the lock, leaving
+  the intact authoritative log untouched.
 * `File.Sync` is the practical durability boundary, not a guarantee against
-  every hardware or filesystem failure. Parent-directory syncing on initial
-  file creation is not performed.
-
+  every hardware or filesystem failure. Parent-directory syncing is performed
+  on Unix during compaction log replacement, not on initial file creation.
 * Single-instance locking uses `<log path>.lock` (`flock` on Unix, `LockFileEx`
   on Windows) paired with an in-process path guard. The 0-byte `.lock` file is
   intentionally left on disk after `Close()`, and the OS kernel releases the
   lock automatically on abnormal process termination. Exclusivity is reliable
   on local filesystems but is not guaranteed on network filesystems (NFS/SMB).
-
 * `Close()` is terminal. Log-close and lock-release errors are preserved via
   `errors.Join`, and lock release is attempted even if closing the log fails.
   Repeated `Close()` calls are no-ops and return `nil`.
@@ -162,48 +172,63 @@ Run the race suite:
 go test -race -count=1 ./...
 ```
 
-The regular suite, race suite, and cross-OS builds (`linux`, `darwin`,
-`windows`) pass in the current development environment. Results can vary with
-the local Go toolchain and platform.
-
-## Benchmark baseline
-
-The benchmark source is [db_bench_test.go](./db_bench_test.go). Run it with:
+Run the seeded model-checked crash recovery matrix:
 
 ```text
-go test -run=^$ -bench=. -benchmem -count=3 ./...
+go test -v -race -run TestVerifiableRecoveryMatrix ./...
 ```
 
-The following approximate ranges were observed on Windows/amd64 with an Intel
-13th Gen Core i7-13700HX on V1.1.0 (snapshots removed, single-instance locking
-enabled). They are baseline measurements, not universal performance guarantees.
-Results depend on the machine, operating system, Go version, filesystem, and
-background load.
+The regular suite, race suite, verifiable recovery matrix, and cross-OS builds
+(`linux/amd64`, `darwin/arm64`, `darwin/amd64`, `windows/amd64`) pass in the
+current development environment. Results can vary with the local Go toolchain
+and platform.
 
-| Benchmark | Observed result |
+## Benchmarks
+
+The benchmark suite is in [db_bench_test.go](./db_bench_test.go). Run it with:
+
+```text
+go test -run='^$' -bench='.' -benchmem -count=6 .
+```
+
+The measurements below were captured on `windows/amd64` with a `13th Gen Intel(R) Core(TM) i7-13700HX` using `-count=6` (16-byte keys, 256-byte values unless noted). They are reproducible local baselines, not universal performance guarantees.
+
+### V1.1.0 vs. V2.0.0 core operations
+
+| Benchmark | V1.1.0 Baseline (`-count=3`) | V2.0.0 (`-count=6`) |
+|---|---|---|
+| `BenchmarkDBSet` | 0.22–0.25 ms/op; 834 B/op; 6 allocs/op | 0.11–0.24 ms/op; 833–834 B/op; 6 allocs/op |
+| `BenchmarkDBGetExisting` | 15.93–17.89 µs/op; 708 B/op; 5 allocs/op | 2.93–3.18 µs/op; 592 B/op; 3 allocs/op |
+| `BenchmarkDBGetMissing` | 31.18–33.83 ns/op; 0 B/op; 0 allocs/op | 23.04–64.07 ns/op; 0 B/op; 0 allocs/op |
+| `BenchmarkDBDeleteExisting` | 0.21–0.27 ms/op; 289 B/op; 4 allocs/op | 0.12–0.26 ms/op; 289 B/op; 4 allocs/op |
+| `BenchmarkDBGetScaling` (1k / 10k / 100k keys) | 14.97–15.59 / 15.44–17.88 / 16.79–32.15 µs/op; 708 B/op; 5 allocs/op | 3.07–3.97 / 3.09–3.61 / 3.27–3.89 µs/op; 592 B/op; 3 allocs/op |
+| `BenchmarkDBIndexHeapPerKey` (1k / 10k / 100k keys) | ~68.0 / ~59.8 / ~51.0 B/key | ~68.1 / ~59.8 / ~51.0 B/key |
+| `BenchmarkDBOpen` (1k keys) | 25.13–38.80 ms/op; 840 KB/op; 7,044 allocs/op | 0.52–0.58 ms/op; 532 KB/op; 3,051 allocs/op |
+| `BenchmarkDBOpen` (10k keys) | 362–390 ms/op; 8.17 MB/op; 70,121 allocs/op | 8.27–13.07 ms/op; 3.89 MB/op; 30,116 allocs/op |
+| `BenchmarkDBOpen` (100k keys) | 3.42–3.65 s/op; 79.9 MB/op; 700,710 allocs/op | 43.91–109.08 ms/op; 35.95 MB/op; 300,590 allocs/op |
+
+### V2.0.0 compaction & workload suite
+
+| Benchmark | Observed result (`-count=6`) |
 |---|---|
-| Set | 0.22–0.25 ms/op; 834 B/op; 6 allocs/op |
-| Get existing key | 15.93–17.89 µs/op; 708 B/op; 5 allocs/op |
-| Get missing key | 31.18–33.83 ns/op; 0 B/op; 0 allocs/op |
-| Delete existing key | 0.21–0.27 ms/op; 289 B/op; 4 allocs/op |
-| Get with 1,000 keys | 14.97–15.59 µs/op; 708 B/op; 5 allocs/op |
-| Get with 10,000 keys | 15.44–17.88 µs/op; 708–709 B/op; 5 allocs/op |
-| Get with 100,000 keys | 16.79–32.15 µs/op; 708 B/op; 5 allocs/op |
-| Index heap estimate, 1,000 keys | ~68.0 bytes/key |
-| Index heap estimate, 10,000 keys | ~59.8 bytes/key |
-| Index heap estimate, 100,000 keys | ~51.0 bytes/key |
-| Open, 1,000 keys | 25.13–38.80 ms/op; 840 KB/op; 7,044–7,045 allocs/op |
-| Open, 10,000 keys | 362–390 ms/op; 8.17 MB/op; 70,120–70,123 allocs/op |
-| Open, 100,000 keys | 3.42–3.65 s/op; 79.9 MB/op; 700,706–700,713 allocs/op |
+| `BenchmarkDBGetValueSizes` (64 B: 1k / 10k / 100k) | 5.56–8.98 / 3.10–3.67 / 3.08–3.44 µs/op; 192 B/op; 3 allocs/op |
+| `BenchmarkDBGetValueSizes` (4 KB: 1k / 10k / 100k) | 5.31–6.38 / 5.52–6.76 / 5.57–6.15 µs/op; 8,977–8,988 B/op; 3 allocs/op |
+| `BenchmarkDBOpenDeadBytesSweep` (10k live: 0% / 50% / 80% dead) | 3.97–8.77 ms (2.76 MB) / 16.87–22.31 ms (5.51 MB) / 38.75–48.11 ms (13.78 MB) |
+| `BenchmarkDBOverwriteHotKeyChurn` (`Open()`, before → after compact) | 7.96–11.35 ms (3.03 MB, 90.9% bloat) → 1.37–1.63 ms (0.28 MB, 0% bloat) |
+| `BenchmarkDBDeleteHeavyOpen` (80% deleted, before → after compact) | 4.82–14.16 ms (3.01 MB, 81.7% bloat) → 0.82–0.95 ms (0.55 MB, 0% bloat) |
+| `BenchmarkDBMixedWorkload` (80r/20w uniform / zipf) | 15.19–27.75 µs/op (p99 518–619 µs) / 15.87–27.42 µs/op (p99 521–631 µs) |
+| `BenchmarkDBMixedWorkload` (95r/5w uniform / zipf) | 6.69–9.30 µs/op / 8.21–8.96 µs/op (p99 508–513 µs) |
+| `BenchmarkDBCompact` (10k live, 50% bloat) | 60.97–68.14 ms/op; 2.76 MB reclaimed; 6.50 MB/op; 30,062 allocs/op |
+| `BenchmarkDBCompact` (50k live, 50% bloat) | 255.28–304.04 ms/op; 13.78 MB reclaimed; 31.50 MB/op; 150,170 allocs/op |
+| `BenchmarkDBCompact` (100k live, 50% bloat) | 533.46–603.11 ms/op; 27.56 MB reclaimed; 62.85 MB/op; 300,304 allocs/op |
 
-SET and DELETE include synchronous durability work (`File.Sync`) and are not
-memory-only measurements. The bytes-per-key values are approximate heap
-estimates, not exact total memory usage. Single-instance locking adds ~10
-allocations (~1.1 KB) once per `Open()` and zero runtime overhead to `Get`,
-`Set`, or `Delete`.
+`SET` and `DELETE` include synchronous durability work (`File.Sync`). On Windows,
+the ~500 µs monotonic clock resolution causes ~3 µs individual `Get()` samples
+in `BenchmarkDBMixedWorkload` to report `0 p50-us`/`0 p95-us`, while synchronous
+writes appear cleanly in `p99-us`.
 
 ## Design documentation
 
 See [design.md](./design.md) for the detailed public API, binary format,
-recovery rules, single-instance locking, write-failure handling, fault-injection
-strategy, platform limitations, and engineering decisions.
+bit-packed index, compaction protocol, crash-state matrix, recovery rules,
+single-instance locking, verifiable crash testing, and platform limitations.

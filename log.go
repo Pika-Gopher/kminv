@@ -28,7 +28,11 @@ type logFile struct {
 }
 
 func openLog(path string) (*logFile, error) {
-	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o644)
+	return openLogWithFS(osStorageFS{}, path)
+}
+
+func openLogWithFS(fs storageFS, path string) (*logFile, error) {
+	file, err := fs.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o644)
 	if err != nil {
 		return nil, fmt.Errorf("open log %q: %w", path, err)
 	}
@@ -103,6 +107,25 @@ func (l *logFile) appendRecord(data []byte) (int64, error) {
 	}
 
 	return offset, nil
+}
+
+func (l *logFile) readRecordAt(offset int64, size uint32) ([]byte, error) {
+	if offset < logHeaderSize {
+		return nil, fmt.Errorf("invalid record offset %d in log %q", offset, l.path)
+	}
+	if size < 17 || size > 4+maxRecordLength {
+		return nil, fmt.Errorf("invalid record size %d at offset %d in log %q", size, offset, l.path)
+	}
+
+	buf := make([]byte, size)
+	if _, err := l.file.ReadAt(buf, offset); err != nil {
+		if err == io.EOF || err == io.ErrUnexpectedEOF {
+			return nil, fmt.Errorf("read record at offset %d in log %q: truncated record", offset, l.path)
+		}
+		return nil, fmt.Errorf("read record at offset %d in log %q: %w", offset, l.path, err)
+	}
+
+	return buf, nil
 }
 
 func (l *logFile) readRecord(offset int64) ([]byte, error) {

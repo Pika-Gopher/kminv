@@ -1,17 +1,40 @@
 package kminv
 
 import (
+	"bufio"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"sync"
+	"time"
+	"os"
 )
 
+const recoveryBufSize = 128 * 1024
+
 type DB struct {
+	fs    storageFS
 	log   *logFile
 	lock  *fileLock
-	index map[string]int64
+	index map[string]uint64
 
+	fileSize  int64
+	liveBytes int64
+
+	recoveryDuration       time.Duration
+	recoveryRecordsScanned int64
+	recoveryBytesTruncated int64
+
+	compactionsCompleted   int64
+	lastCompactionDuration time.Duration
+	lastBytesBeforeCompact int64
+	lastBytesAfterCompact  int64
+
+	gets    int64
+	sets    int64
+	deletes int64
+	
 	mu     sync.Mutex
 	closed bool
 	failed error
@@ -19,36 +42,50 @@ type DB struct {
 	syncLog     func() error
 	truncateLog func(int64) error
 	closeLog    func() error
-	releaseLock	func() error
+	releaseLock func() error
 }
 
 func Open(path string) (*DB, error) {
+	return openWithFS(osStorageFS{}, path)
+}
+
+func openWithFS(fs storageFS, path string) (*DB, error) {
 	lock, err := acquireFileLock(path + ".lock")
 	if err != nil {
 		return nil, fmt.Errorf("open database: %w", err)
 	}
 
-	log, err := openLog(path)
+	if err := fs.Remove(path + ".compact"); err != nil && !errors.Is(err, os.ErrNotExist) {
+		_ = lock.release()
+		return nil, fmt.Errorf("open database: remove orphan compact file: %w", err)
+	}
+
+	log, err := openLogWithFS(fs, path)
 	if err != nil {
 		_ = lock.release()
 		return nil, fmt.Errorf("open database: %w", err)
 	}
 
 	db := &DB{
-		log:         log,
+		fs:          fs,
 		lock:        lock,
-		index:       make(map[string]int64),
-		syncLog:     log.sync,
-		truncateLog: log.truncate,
-		closeLog:    log.close,
+		index:       make(map[string]uint64),
 		releaseLock: lock.release,
 	}
+	db.setLog(log)
 	if err := db.recover(); err != nil {
 		_ = log.close()
 		_ = lock.release()
 		return nil, fmt.Errorf("recover database: %w", err)
 	}
 	return db, nil
+}
+
+func (db *DB) setLog(log *logFile) {
+	db.log = log
+	db.syncLog = log.sync
+	db.truncateLog = log.truncate
+	db.closeLog = log.close
 }
 
 func (db *DB) Close() error {
@@ -78,12 +115,14 @@ func (db *DB) Get(key []byte) ([]byte, bool, error) {
 		return nil, false, fmt.Errorf("database has failed: %w", db.failed)
 	}
 
-	offset, ok := db.index[string(key)]
+	entry, ok := db.index[string(key)]
 	if !ok {
+		db.gets++
 		return nil, false, nil
 	}
+	offset, size := unpackIndexEntry(entry)
 
-	data, err := db.log.readRecord(offset)
+	data, err := db.log.readRecordAt(offset, size)
 	if err != nil {
 		return nil, false, fmt.Errorf("read record for key at offset %d: %w", offset, err)
 	}
@@ -98,6 +137,7 @@ func (db *DB) Get(key []byte) ([]byte, bool, error) {
 		return nil, false, fmt.Errorf("indexed record at offset %d has a different key", offset)
 	}
 
+	db.gets++
 	return record.Value, true, nil
 }
 
@@ -128,15 +168,32 @@ func (db *DB) Set(key, value []byte) error {
 	}
 	previousEnd := info.Size()
 
+	entrySize := uint32(len(data))
+	if _, err := packIndexEntry(previousEnd, entrySize); err != nil {
+		return fmt.Errorf("pack index entry for SET: %w", err)
+	}
+
 	offset, err := db.log.appendRecord(data)
 	if err != nil {
 		return db.rollbackMutation(previousEnd, fmt.Errorf("append SET record: %w", err))
+	}
+	entry, err := packIndexEntry(offset, entrySize)
+	if err != nil {
+		return db.rollbackMutation(previousEnd, fmt.Errorf("pack index entry for SET: %w", err))
 	}
 	if err := db.syncLog(); err != nil {
 		return db.rollbackMutation(previousEnd, fmt.Errorf("sync SET record: %w", err))
 	}
 
-	db.index[string(record.Key)] = offset
+	k := string(record.Key)
+	if oldEntry, exists := db.index[k]; exists {
+		_, oldSize := unpackIndexEntry(oldEntry)
+		db.liveBytes -= int64(oldSize)
+	}
+	db.index[k] = entry
+	db.liveBytes += int64(entrySize)
+	db.fileSize = offset + int64(len(data))
+	db.sets++
 	return nil
 }
 
@@ -159,7 +216,11 @@ func (db *DB) Delete(key []byte) error {
 	if err != nil {
 		return fmt.Errorf("encode DELETE record: %w", err)
 	}
-	if _, ok := db.index[string(record.Key)]; !ok {
+
+	k := string(record.Key)
+	oldEntry, ok := db.index[k]
+	if !ok {
+		db.deletes++
 		return nil
 	}
 
@@ -169,7 +230,7 @@ func (db *DB) Delete(key []byte) error {
 	}
 	previousEnd := info.Size()
 
-	_, err = db.log.appendRecord(data)
+	offset, err := db.log.appendRecord(data)
 	if err != nil {
 		return db.rollbackMutation(previousEnd, fmt.Errorf("append DELETE record: %w", err))
 	}
@@ -177,8 +238,20 @@ func (db *DB) Delete(key []byte) error {
 		return db.rollbackMutation(previousEnd, fmt.Errorf("sync DELETE record: %w", err))
 	}
 
-	delete(db.index, string(record.Key))
+	_, oldSize := unpackIndexEntry(oldEntry)
+	db.liveBytes -= int64(oldSize)
+	delete(db.index, k)
+	db.fileSize = offset + int64(len(data))
+	db.deletes++
 	return nil
+}
+
+func (db *DB) deadBytes() int64 {
+	payload := db.fileSize - logHeaderSize
+	if payload <= db.liveBytes {
+		return 0
+	}
+	return payload - db.liveBytes
 }
 
 func (db *DB) rollbackMutation(previousEnd int64, operationErr error) error {
@@ -190,10 +263,13 @@ func (db *DB) rollbackMutation(previousEnd int64, operationErr error) error {
 		db.failed = errors.Join(operationErr, fmt.Errorf("rollback sync failed: %w", err))
 		return db.failed
 	}
+	db.fileSize = previousEnd
 	return operationErr
 }
 
 func (db *DB) recover() error {
+	start := time.Now()
+
 	info, err := db.log.file.Stat()
 	if err != nil {
 		return fmt.Errorf("stat log for recovery: %w", err)
@@ -201,42 +277,87 @@ func (db *DB) recover() error {
 	end := info.Size()
 	offset := int64(logHeaderSize)
 
+	var recordsScanned int64
+	var bytesTruncated int64
+
+	sr := io.NewSectionReader(db.log.file, logHeaderSize, end-logHeaderSize)
+	br := bufio.NewReaderSize(sr, recoveryBufSize)
+
+	var lengthPrefix [4]byte
+	var recordBuf []byte
+
 	for offset < end {
 		remaining := end - offset
 		if remaining < 4 {
-			return db.recoverTail(offset)
+			if err := db.recoverTail(offset); err != nil {
+				return err
+			}
+			bytesTruncated = end - offset
+			break
 		}
 
-		var lengthPrefix [4]byte
-		if _, err := db.log.file.ReadAt(lengthPrefix[:], offset); err != nil {
+		if _, err := io.ReadFull(br, lengthPrefix[:]); err != nil {
 			return fmt.Errorf("read record length at offset %d: %w", offset, err)
 		}
+
 		recordLength := binary.BigEndian.Uint32(lengthPrefix[:])
 		if recordLength < 13 || recordLength > maxRecordLength {
 			return fmt.Errorf("invalid record length %d at offset %d", recordLength, offset)
 		}
-		if int64(recordLength)+4 > remaining {
-			return db.recoverTail(offset)
+
+		physicalSize := int64(recordLength) + 4
+		if physicalSize > remaining {
+			if err := db.recoverTail(offset); err != nil {
+				return err
+			}
+			bytesTruncated = end - offset
+			break
 		}
 
-		data, err := db.log.readRecord(offset)
-		if err != nil {
+		if cap(recordBuf) < int(physicalSize) {
+			recordBuf = make([]byte, physicalSize)
+		} else {
+			recordBuf = recordBuf[:physicalSize]
+		}
+		copy(recordBuf[:4], lengthPrefix[:])
+		if _, err := io.ReadFull(br, recordBuf[4:]); err != nil {
 			return fmt.Errorf("read record at offset %d: %w", offset, err)
 		}
-		record, err := decodeRecord(data)
+
+		record, err := decodeRecord(recordBuf)
 		if err != nil {
 			return fmt.Errorf("decode record at offset %d: %w", offset, err)
 		}
 
+		recordsScanned++
+		k := string(record.Key)
 		switch record.Op {
 		case OpSet:
-			db.index[string(record.Key)] = offset
+			entry, err := packIndexEntry(offset, uint32(physicalSize))
+			if err != nil {
+				return fmt.Errorf("pack index entry at offset %d: %w", offset, err)
+			}
+			if oldEntry, exists := db.index[k]; exists {
+				_, oldSize := unpackIndexEntry(oldEntry)
+				db.liveBytes -= int64(oldSize)
+			}
+			db.index[k] = entry
+			db.liveBytes += physicalSize
 		case OpDelete:
-			delete(db.index, string(record.Key))
+			if oldEntry, exists := db.index[k]; exists {
+				_, oldSize := unpackIndexEntry(oldEntry)
+				db.liveBytes -= int64(oldSize)
+				delete(db.index, k)
+			}
 		}
-		offset += int64(len(data))
+
+		offset += physicalSize
 	}
 
+	db.fileSize = offset
+	db.recoveryDuration = time.Since(start)
+	db.recoveryRecordsScanned = recordsScanned
+	db.recoveryBytesTruncated = bytesTruncated
 	return nil
 }
 
