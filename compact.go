@@ -2,7 +2,9 @@ package kminv
 
 import (
 	"bufio"
+	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -12,6 +14,9 @@ import (
 )
 
 const compactBufSize = 128 * 1024
+const defaultCompactBytesPerSecond int64 = 50 * 1024 * 1024
+
+var errCompactionRunning = errors.New("compaction already running")
 
 type offsetWriter struct {
 	file   storageFile
@@ -30,6 +35,15 @@ func (w *offsetWriter) Write(p []byte) (int, error) {
 // Compact rewrites the authoritative log to contain only live records and
 // atomically replaces the active log file.
 func (db *DB) Compact() error {
+	return db.compact(defaultCompactBytesPerSecond)
+}
+
+// compact limits pre-copy throughput; zero disables the limit.
+func (db *DB) compact(maxBytesPerSecond int64) error {
+	return db.compactContext(context.Background(), maxBytesPerSecond)
+}
+
+func (db *DB) compactContext(ctx context.Context, maxBytesPerSecond int64) error {
 	db.mu.Lock()
 
 	if db.closed {
@@ -43,7 +57,7 @@ func (db *DB) Compact() error {
 	}
 	if db.compacting != nil {
 		db.mu.Unlock()
-		return fmt.Errorf("compaction already running")
+		return errCompactionRunning
 	}
 	db.compacting = make(chan struct{})
 	defer func() {
@@ -102,9 +116,29 @@ func (db *DB) Compact() error {
 		}
 		return entries[i].key < entries[j].key
 	})
+	copyStart := time.Now()
+	var copied int64
 	for _, item := range entries {
+		if err := ctx.Err(); err != nil {
+			cleanupTemp()
+			return err
+		}
 		key, entry := item.key, item.entry
 		offset, size := unpackIndexEntry(entry)
+		if maxBytesPerSecond > 0 {
+			copied += int64(size)
+			target := time.Duration(float64(copied) / float64(maxBytesPerSecond) * float64(time.Second))
+			if delay := target - time.Since(copyStart); delay > 0 {
+				timer := time.NewTimer(delay)
+				select {
+				case <-timer.C:
+				case <-ctx.Done():
+					timer.Stop()
+					cleanupTemp()
+					return ctx.Err()
+				}
+			}
+		}
 		data, err := source.readRecordAt(offset, size)
 		if err != nil {
 			cleanupTemp()

@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 type faultFS struct {
@@ -53,6 +54,20 @@ func (f *faultFS) NeedsCloseBeforeRename() bool {
 }
 
 func boolPtr(v bool) *bool { return &v }
+
+func TestCompactPrecopyRateLimit(t *testing.T) {
+	db := openTestDB(t, filepath.Join(t.TempDir(), "data.log"))
+	if err := db.Set([]byte("key"), make([]byte, 4096)); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	if err := db.compact(64 * 1024); err != nil {
+		t.Fatal(err)
+	}
+	if elapsed := time.Since(start); elapsed < 50*time.Millisecond {
+		t.Fatalf("compaction finished in %v; pre-copy rate limit was not applied", elapsed)
+	}
+}
 
 func TestCompactReplaysConcurrentMutations(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "data.log")
