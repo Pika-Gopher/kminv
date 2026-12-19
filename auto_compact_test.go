@@ -37,6 +37,34 @@ func TestAutoCompactRejectsInvalidConfig(t *testing.T) {
 	}
 }
 
+func TestAutoCompactSoftThresholdWaitsForIdle(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "data.log"), WithAutoCompact(AutoCompactConfig{
+		MinFileSizeBytes: 1, SoftBloatRatio: 0.2, HardBloatRatio: 0.99,
+		IdleWindow: 300 * time.Millisecond, CheckInterval: 5 * time.Millisecond,
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for i := 0; i < 2; i++ {
+		if err := db.Set([]byte("key"), make([]byte, 1024)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	time.Sleep(50 * time.Millisecond)
+	if n := db.Stats().CompactionsCompleted; n != 0 {
+		t.Fatalf("compacted before idle window: %d", n)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if db.Stats().CompactionsCompleted > 0 {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("soft threshold did not trigger after idle window")
+}
+
 func TestCloseCancelsPacedAutoCompaction(t *testing.T) {
 	db, err := Open(filepath.Join(t.TempDir(), "data.log"), WithAutoCompact(AutoCompactConfig{
 		MinFileSizeBytes: 1, SoftBloatRatio: 0.2, HardBloatRatio: 0.4,

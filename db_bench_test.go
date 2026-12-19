@@ -69,6 +69,22 @@ func BenchmarkDBGetExisting(b *testing.B) {
 	}
 }
 
+func BenchmarkDBGetParallel(b *testing.B) {
+	db, key, _ := openBenchmarkDB(b, 1000, benchmarkValueSize)
+	defer db.Close()
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			_, ok, err := db.Get(key)
+			if err != nil || !ok {
+				b.Errorf("Get failed: present=%t err=%v", ok, err)
+				return
+			}
+		}
+	})
+}
+
 func BenchmarkDBGetMissing(b *testing.B) {
 	db, _, _ := openBenchmarkDB(b, 1, benchmarkValueSize)
 	defer db.Close()

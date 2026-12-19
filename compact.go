@@ -296,7 +296,10 @@ func (db *DB) publishCompactedLog(compactPath string) error {
 	oldCloseErr := db.closeLog()
 	db.setLog(newLog)
 	if oldCloseErr != nil {
-		return fmt.Errorf("compact close previous log: %w", oldCloseErr)
+		// The replacement is already published, but the caller has not installed
+		// its new index. Refuse operations rather than use offsets from the old log.
+		db.failed = fmt.Errorf("compact close previous log: %w", oldCloseErr)
+		return db.failed
 	}
 	return nil
 }

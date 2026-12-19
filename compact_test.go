@@ -2,9 +2,11 @@ package kminv
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -54,6 +56,89 @@ func (f *faultFS) NeedsCloseBeforeRename() bool {
 }
 
 func boolPtr(v bool) *bool { return &v }
+
+func TestCompactOldLogCloseFailureMarksDatabaseFailed(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "data.log")
+	db := openTestDB(t, path)
+	if db.fs.NeedsCloseBeforeRename() {
+		t.Skip("replacement closes the old log before rename")
+	}
+	if err := db.Set([]byte("key"), []byte("value")); err != nil {
+		t.Fatal(err)
+	}
+	closeLog := db.closeLog
+	db.closeLog = func() error {
+		if err := closeLog(); err != nil {
+			return err
+		}
+		return errors.New("injected close error")
+	}
+	if err := db.compact(0); err == nil {
+		t.Fatal("expected close failure")
+	}
+	if _, _, err := db.Get([]byte("key")); err == nil {
+		t.Fatal("Get should reject a failed database")
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	value, ok, err := reopened.Get([]byte("key"))
+	if err != nil || !ok || string(value) != "value" {
+		t.Fatalf("reopened Get = %q, %t, %v", value, ok, err)
+	}
+}
+
+func TestOnlineCompactionConcurrentReadersAndWriters(t *testing.T) {
+	db := openTestDB(t, filepath.Join(t.TempDir(), "data.log"))
+	var wg sync.WaitGroup
+	errs := make(chan error, 5)
+	for worker := 0; worker < 4; worker++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			key := []byte(fmt.Sprintf("worker-%d", id))
+			for i := 0; i < 100; i++ {
+				value := []byte(fmt.Sprintf("value-%d", i))
+				if err := db.Set(key, value); err != nil {
+					errs <- err
+					return
+				}
+				got, ok, err := db.Get(key)
+				if err != nil || !ok || string(got) != string(value) {
+					errs <- fmt.Errorf("Get(%s) = %q, %t, %v", key, got, ok, err)
+					return
+				}
+			}
+		}(worker)
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 10; i++ {
+			if err := db.compact(0); err != nil {
+				errs <- err
+				return
+			}
+		}
+	}()
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
+	for i := 0; i < 4; i++ {
+		key := []byte(fmt.Sprintf("worker-%d", i))
+		got, ok, err := db.Get(key)
+		if err != nil || !ok || string(got) != "value-99" {
+			t.Errorf("final Get(%s) = %q, %t, %v", key, got, ok, err)
+		}
+	}
+}
 
 func TestCompactPrecopyRateLimit(t *testing.T) {
 	db := openTestDB(t, filepath.Join(t.TempDir(), "data.log"))
