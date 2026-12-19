@@ -57,6 +57,169 @@ func (f *faultFS) NeedsCloseBeforeRename() bool {
 
 func boolPtr(v bool) *bool { return &v }
 
+func TestCloseWaitsForOnlineCompaction(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "data.log")
+	started, resume := make(chan struct{}), make(chan struct{})
+	fs := &faultFS{base: osStorageFS{}}
+	fs.onOpenFile = func(name string, flag int, perm os.FileMode) (storageFile, error) {
+		file, err := fs.base.OpenFile(name, flag, perm)
+		if err != nil || name != path+".compact" {
+			return file, err
+		}
+		first := true
+		return &faultFile{base: file, onSync: func() error {
+			if first {
+				first = false
+				close(started)
+				<-resume
+			}
+			return file.Sync()
+		}}, nil
+	}
+	db, err := openWithFS(fs, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Set([]byte("key"), []byte("value")); err != nil {
+		t.Fatal(err)
+	}
+	compactDone := make(chan error, 1)
+	go func() { compactDone <- db.compact(0) }()
+	<-started
+	if err := db.compact(0); !errors.Is(err, errCompactionRunning) {
+		close(resume)
+		<-compactDone
+		t.Fatalf("concurrent Compact error = %v", err)
+	}
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- db.Close() }()
+	select {
+	case err := <-closeDone:
+		close(resume)
+		<-compactDone
+		t.Fatalf("Close returned before compaction finished: %v", err)
+	case <-time.After(25 * time.Millisecond):
+	}
+	close(resume)
+	if err := <-compactDone; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-closeDone; err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	value, ok, err := reopened.Get([]byte("key"))
+	if err != nil || !ok || string(value) != "value" {
+		t.Fatalf("Get after reopen = %q, %t, %v", value, ok, err)
+	}
+}
+
+// This matrix injects failures after mutations committed while the snapshot
+// copy was in progress. Reopening must recover every acknowledged mutation.
+func TestOnlineCompactionFaultsPreserveConcurrentMutations(t *testing.T) {
+	for _, phase := range []string{"success", "snapshot-sync", "final-sync", "rename", "directory-sync", "reopen"} {
+		t.Run(phase, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "data.log")
+			atSnapshot, resume := make(chan struct{}), make(chan struct{})
+			injected := errors.New("injected " + phase)
+			fs := &faultFS{base: osStorageFS{}}
+			renamed := false
+			fs.onOpenFile = func(name string, flag int, perm os.FileMode) (storageFile, error) {
+				if name == path && renamed && phase == "reopen" {
+					return nil, injected
+				}
+				file, err := fs.base.OpenFile(name, flag, perm)
+				if err != nil || name != path+".compact" {
+					return file, err
+				}
+				calls := 0
+				return &faultFile{base: file, onSync: func() error {
+					calls++
+					if calls == 1 {
+						close(atSnapshot)
+						<-resume
+						if phase == "snapshot-sync" {
+							return injected
+						}
+					}
+					if calls == 2 && phase == "final-sync" {
+						return injected
+					}
+					return file.Sync()
+				}}, nil
+			}
+			fs.onRename = func(old, new string) error {
+				if phase == "rename" {
+					return injected
+				}
+				if err := fs.base.Rename(old, new); err != nil {
+					return err
+				}
+				renamed = true
+				return nil
+			}
+			fs.onSyncDir = func(dir string) error {
+				if phase == "directory-sync" {
+					return injected
+				}
+				return fs.base.SyncDir(dir)
+			}
+			db, err := openWithFS(fs, path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			for _, key := range []string{"overwrite", "delete"} {
+				if err := db.Set([]byte(key), []byte("old")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			done := make(chan error, 1)
+			go func() { done <- db.compact(0) }()
+			<-atSnapshot
+			for _, op := range []struct{ key, value string }{{"overwrite", "new"}, {"added", "new"}} {
+				if err := db.Set([]byte(op.key), []byte(op.value)); err != nil {
+					close(resume)
+					<-done
+					t.Fatal(err)
+				}
+			}
+			if err := db.Delete([]byte("delete")); err != nil {
+				close(resume)
+				<-done
+				t.Fatal(err)
+			}
+			close(resume)
+			err = <-done
+			if phase == "success" && err != nil {
+				t.Fatal(err)
+			}
+			if phase != "success" && !errors.Is(err, injected) {
+				t.Fatalf("compact error = %v, want %v", err, injected)
+			}
+			_ = db.Close()
+			reopened, err := Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reopened.Close()
+			for _, key := range []string{"overwrite", "added"} {
+				value, ok, err := reopened.Get([]byte(key))
+				if err != nil || !ok || string(value) != "new" {
+					t.Fatalf("Get(%s) = %q, %t, %v", key, value, ok, err)
+				}
+			}
+			if _, ok, err := reopened.Get([]byte("delete")); err != nil || ok {
+				t.Fatalf("deleted key present=%t err=%v", ok, err)
+			}
+		})
+	}
+}
+
 func TestCompactFinalSyncFailureKeepsOriginalLog(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "data.log")
 	fs := &faultFS{base: osStorageFS{}}
@@ -106,6 +269,7 @@ func TestCompactFinalSyncFailureKeepsOriginalLog(t *testing.T) {
 func TestCompactOldLogCloseFailureMarksDatabaseFailed(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "data.log")
 	db := openTestDB(t, path)
+	defer db.Close()
 	if db.fs.NeedsCloseBeforeRename() {
 		t.Skip("replacement closes the old log before rename")
 	}
@@ -141,6 +305,7 @@ func TestCompactOldLogCloseFailureMarksDatabaseFailed(t *testing.T) {
 
 func TestOnlineCompactionConcurrentReadersAndWriters(t *testing.T) {
 	db := openTestDB(t, filepath.Join(t.TempDir(), "data.log"))
+	defer db.Close()
 	var wg sync.WaitGroup
 	errs := make(chan error, 5)
 	for worker := 0; worker < 4; worker++ {
@@ -188,6 +353,7 @@ func TestOnlineCompactionConcurrentReadersAndWriters(t *testing.T) {
 
 func TestCompactPrecopyRateLimit(t *testing.T) {
 	db := openTestDB(t, filepath.Join(t.TempDir(), "data.log"))
+	defer db.Close()
 	if err := db.Set([]byte("key"), make([]byte, 4096)); err != nil {
 		t.Fatal(err)
 	}
@@ -265,6 +431,7 @@ func TestCompactReplaysConcurrentMutations(t *testing.T) {
 
 func TestCompactPacksHotKeysFirst(t *testing.T) {
 	db := openTestDB(t, filepath.Join(t.TempDir(), "data.log"))
+	defer db.Close()
 	for _, key := range []string{"cold", "hot"} {
 		if err := db.Set([]byte(key), []byte("value")); err != nil {
 			t.Fatal(err)
