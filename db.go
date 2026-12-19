@@ -2,13 +2,15 @@ package kminv
 
 import (
 	"bufio"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
-	"sync"
-	"time"
 	"os"
+	"sync"
+	"sync/atomic"
+	"time"
 )
 
 const recoveryBufSize = 128 * 1024
@@ -31,13 +33,18 @@ type DB struct {
 	lastBytesBeforeCompact int64
 	lastBytesAfterCompact  int64
 
-	gets    int64
-	sets    int64
-	deletes int64
-	
-	mu     sync.Mutex
-	closed bool
-	failed error
+	gets                 atomic.Int64
+	heat                 heatSketch
+	sets                 int64
+	deletes              int64
+	lastMutationUnixNano atomic.Int64
+	autoCancel           context.CancelFunc
+	autoWG               sync.WaitGroup
+
+	mu         sync.RWMutex
+	compacting chan struct{}
+	closed     bool
+	failed     error
 
 	syncLog     func() error
 	truncateLog func(int64) error
@@ -45,8 +52,30 @@ type DB struct {
 	releaseLock func() error
 }
 
-func Open(path string) (*DB, error) {
-	return openWithFS(osStorageFS{}, path)
+func Open(path string, opts ...Option) (*DB, error) {
+	var o options
+	for _, opt := range opts {
+		if opt == nil {
+			return nil, fmt.Errorf("nil database option")
+		}
+		opt(&o)
+	}
+	if o.auto != nil {
+		if err := o.auto.validate(); err != nil {
+			return nil, err
+		}
+	}
+	db, err := openWithFS(osStorageFS{}, path)
+	if err != nil {
+		return nil, err
+	}
+	if o.auto != nil {
+		ctx, cancel := context.WithCancel(context.Background())
+		db.autoCancel = cancel
+		db.autoWG.Add(1)
+		go db.runAutoCompact(ctx, *o.auto)
+	}
+	return db, nil
 }
 
 func openWithFS(fs storageFS, path string) (*DB, error) {
@@ -73,6 +102,7 @@ func openWithFS(fs storageFS, path string) (*DB, error) {
 		releaseLock: lock.release,
 	}
 	db.setLog(log)
+	db.lastMutationUnixNano.Store(time.Now().UnixNano())
 	if err := db.recover(); err != nil {
 		_ = log.close()
 		_ = lock.release()
@@ -89,7 +119,17 @@ func (db *DB) setLog(log *logFile) {
 }
 
 func (db *DB) Close() error {
+	if db.autoCancel != nil {
+		db.autoCancel()
+		db.autoWG.Wait()
+	}
 	db.mu.Lock()
+	for db.compacting != nil {
+		done := db.compacting
+		db.mu.Unlock()
+		<-done
+		db.mu.Lock()
+	}
 	defer db.mu.Unlock()
 
 	if db.closed {
@@ -105,8 +145,8 @@ func (db *DB) Close() error {
 }
 
 func (db *DB) Get(key []byte) ([]byte, bool, error) {
-	db.mu.Lock()
-	defer db.mu.Unlock()
+	db.mu.RLock()
+	defer db.mu.RUnlock()
 
 	if db.closed {
 		return nil, false, fmt.Errorf("database is closed")
@@ -117,7 +157,7 @@ func (db *DB) Get(key []byte) ([]byte, bool, error) {
 
 	entry, ok := db.index[string(key)]
 	if !ok {
-		db.gets++
+		db.recordGet(nil, false)
 		return nil, false, nil
 	}
 	offset, size := unpackIndexEntry(entry)
@@ -137,7 +177,7 @@ func (db *DB) Get(key []byte) ([]byte, bool, error) {
 		return nil, false, fmt.Errorf("indexed record at offset %d has a different key", offset)
 	}
 
-	db.gets++
+	db.recordGet(key, true)
 	return record.Value, true, nil
 }
 
@@ -194,6 +234,7 @@ func (db *DB) Set(key, value []byte) error {
 	db.liveBytes += int64(entrySize)
 	db.fileSize = offset + int64(len(data))
 	db.sets++
+	db.lastMutationUnixNano.Store(time.Now().UnixNano())
 	return nil
 }
 
@@ -243,6 +284,7 @@ func (db *DB) Delete(key []byte) error {
 	delete(db.index, k)
 	db.fileSize = offset + int64(len(data))
 	db.deletes++
+	db.lastMutationUnixNano.Store(time.Now().UnixNano())
 	return nil
 }
 

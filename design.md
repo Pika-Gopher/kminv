@@ -1,12 +1,12 @@
 # kminv — Design Specification
 
-**Version:** 2.0.0
+**Version:** 2.1.0 (in development)
 
 **Language:** Go
 
 **Project type:** Persistent, embedded key-value database
 
-**Status:** V2.0.0 release — bit-packed `uint64` index, 1-syscall `Get()`, buffered sequential recovery, crash-safe synchronous `Compact()`, verifiable crash-recovery matrix, `Stats()`, and workload-driven benchmarks.
+**Status:** V2.0.0 released; V2.1.0 in development. This document describes the V2.1.0 implementation; historical results are labeled by version.
 
 ## 1. Project Overview
 
@@ -29,15 +29,14 @@ kminv is an embedded, single-instance database. Opening the same database concur
 * Reason explicitly about failure modes, data integrity, and synchronization.
 * Validate every optimization against reproducible benchmarks.
 
-### 1.3 Non-goals for V2.0.0
+### 1.3 Non-goals for V2.1.0
 
-kminv V2.0.0 does not implement:
+kminv V2.1.0 does not implement:
 
 * SQL, transactions, or multi-key atomic operations.
 * A network server or distributed replication.
 * Multiple processes accessing the same database simultaneously.
 * A B-tree or LSM-tree on-disk storage architecture.
-* Concurrent read paths (`sync.RWMutex`), heat-packed online compaction, or automatic background compaction (planned for V2.1.0).
 * Ordered iteration, range queries, or prefix scans (planned for V2.2.0).
 * Automatic eviction or expiration of keys.
 * Encryption or cryptographic integrity protection.
@@ -149,7 +148,20 @@ type Stats struct {
     Deletes int64
 }
 
-func Open(path string) (*DB, error)
+type Option func(*options)
+
+type AutoCompactConfig struct {
+    MinFileSizeBytes int64
+    SoftBloatRatio   float64
+    HardBloatRatio   float64
+    IdleWindow       time.Duration
+    CheckInterval    time.Duration
+    MaxBytesPerSec   int64
+    OnError          func(error)
+}
+
+func Open(path string, opts ...Option) (*DB, error)
+func WithAutoCompact(cfg AutoCompactConfig) Option
 
 func (db *DB) Set(key, value []byte) error
 
@@ -180,6 +192,8 @@ Responsibilities:
 6. Return a usable `DB` instance only after successful initialization; release both the log handle and the lock if recovery fails.
 
 If unrecoverable corruption is detected, `Open` returns an error.
+
+Without options, `Open` starts no background goroutine. `WithAutoCompact` enables periodic compaction. Zero values choose defaults of 4 MiB minimum file size, 0.30 soft bloat, 0.70 hard bloat, 500 ms idle window, and 250 ms check interval; `MaxBytesPerSec == 0` instead means unlimited. Invalid configurations fail before the database is opened. The callback runs on the scheduler goroutine and must not call `Close`, which waits for that goroutine.
 
 ### 4.2 `Set`
 
@@ -225,7 +239,7 @@ Reclaims dead space from overwritten and deleted records by writing all live rec
 
 ### 4.6 `Stats` and `Stats.Sub`
 
-`Stats()` acquires `db.mu` and returns a point-in-time value snapshot with zero disk I/O and zero background goroutines. `BloatRatio` is `DeadBytes / (FileSizeBytes - logHeaderSize)` (or `0` when the log contains no payload).
+`Stats()` takes a read lock and returns a metrics snapshot without disk I/O. `BloatRatio` is `DeadBytes / (FileSizeBytes - logHeaderSize)` (or `0` when the log contains no payload). The Get counter is atomic and may advance while the other fields are being read.
 
 `Sub(prev)` subtracts cumulative counters (`Gets`, `Sets`, `Deletes`, `CompactionsCompleted`) while preserving the newer snapshot's instantaneous gauges (`LiveKeys`, `FileSizeBytes`, `LiveBytes`, `DeadBytes`, `BloatRatio`) and latest recovery/compaction metadata.
 
@@ -235,12 +249,12 @@ Closes the database safely.
 
 It must:
 
-1. Mark the instance closed while holding `db.mu`, preventing new operations from beginning.
-2. Close the log file.
-3. Release the single-instance lock even if closing the log file returns an error.
+1. Cancel and wait for the optional background scheduler.
+2. Wait for any active manual compaction, then mark the instance closed while holding `db.mu`.
+3. Close the log and release the single-instance lock even if log closure fails.
 4. Return log-close and/or lock-release errors, preserving both via `errors.Join` when both fail.
 
-The instance remains terminally closed after `Close()` begins, including when log closure or lock release returns an error. Repeated `Close()` calls are no-ops and return `nil`.
+Operations may continue while `Close` waits for an active compaction. Once marked closed, the instance remains terminally closed even if log closure or lock release returns an error. Repeated `Close()` calls return `nil`.
 
 ### 4.8 CLI boundary
 
@@ -262,7 +276,7 @@ Commands are case-insensitive. Arguments are separated by whitespace, and double
 
 ## 5. On-Disk Log Format
 
-The database uses a binary append-only log (format unchanged from V1.x; V1.x logs are directly compatible with V2.0.0).
+The database uses a binary append-only log. Its format is unchanged from V1.x and V2.0.0.
 
 ### 5.1 File header
 
@@ -410,9 +424,11 @@ kminv lives in a single package named `kminv`, separated by responsibility:
 * Unix (`//go:build unix`): `os.Rename` over the active log while keeping the old handle open, followed by `SyncDir` on the parent directory.
 * Windows (`//go:build windows`): signals `NeedsCloseBeforeRename() == true` and calls `windows.MoveFileEx` with `MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH`.
 
-### 8.6 `compact.go` — Synchronous log compaction
+### 8.6 `compact.go` — Online log compaction
 
-* Implements `DB.Compact()`, streaming verified live records through a 128 KB `bufio.Writer` (backed by an `offsetWriter` over `storageFile.WriteAt`) into `<log path>.compact`, syncing, closing, and publishing atomically.
+* Implements heat-sorted pre-copy, delta replay, pacing, and atomic publication. It uses a 128 KiB buffered writer backed by `storageFile.WriteAt`.
+
+`sketch.go` implements approximate read-heat tracking; `auto_compact.go` implements the opt-in scheduler and configuration.
 
 ### 8.7 `stats.go` — Storage diagnostics
 
@@ -477,20 +493,26 @@ Startup fails if it encounters:
 
 Recovery never scans arbitrary bytes looking for a next record.
 
-## 10. Synchronous Crash-Safe Compaction (`Compact()`)
+## 10. Online Crash-Safe Compaction (`Compact()`)
 
 ### 10.1 Execution protocol
 
-1. Acquire `db.mu` (reject if closed or in `failed` state).
-2. Create `<log path>.compact` (`O_RDWR | O_CREATE | O_TRUNC`) and write the 12-byte log header via a 128 KB `bufio.Writer`.
-3. Iterate `db.index`, reading each live record via `readRecordAt(offset, size)`, verifying its CRC-32, `OpSet`, and key match, writing the raw validated frame to `<log path>.compact`, and recording its new packed `(writeOffset, size)` in `newIndex`.
-4. Flush the writer, call `Sync()` on `<log path>.compact`, and close it.
+1. Take the exclusive lock; reject closed, failed, or already-compacting databases. Copy index entries and capture the source log and file-size cutoff. Release the lock.
+2. Estimate heat for the snapshot and sort entries by descending heat, breaking ties by key. Copy each verified live `SET` into `<log path>.compact` using a 128 KiB buffered writer, recording new offsets in a separate index. Foreground operations continue.
+3. Flush and sync the snapshot without the database lock. Manual `Compact` targets an average pre-copy rate of 50 MiB/s; the automatic scheduler uses its configured rate. Pacing is based on elapsed time and bytes copied, not a token bucket. Stalls may permit catch-up bursts, and whole records can be read or written in bursts. Delta replay is not paced.
+4. Take the exclusive lock. Sequentially read and validate all committed records appended since the cutoff, append them to the temporary log, and reconcile overwrites and deletes in the new index and live-byte count. Flush, sync again, and close the temporary log.
 5. Atomically publish `<log path>.compact` over `<log path>`:
    * **Unix:** `Rename`, `SyncDir(parentDir)`, open the new `<log path>`, close the old handle.
    * **Windows:** Close the active `<log path>` handle (while keeping `<log path>.lock` held), `MoveFileEx(..., MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)`, `SyncDir`, reopen `<log path>`.
-6. Swap `db.log`, `db.index = newIndex`, `db.liveBytes`, `db.fileSize`, and update compaction metrics.
+6. Install the new index, log handle, live-byte count, and file size; update compaction metrics; release the lock. Only one compaction runs at a time. The final replay, sync, and publication still block foreground operations; replayed delta records can themselves create dead bytes.
 
-### 10.2 Crash-state matrix
+The optional scheduler checks bloat and size at its configured interval. It triggers immediately at the hard threshold, or at the soft threshold after the idle window since the last successful log mutation. It skips an already-running compaction and reports other background errors through `OnError` if supplied.
+
+### 10.2 Read heat
+
+Each DB has a fixed 4 × 4,096 array of atomic 32-bit counters. A successful `Get` increments one counter in each row; estimated heat is their minimum. The process-local hash seed and sketch are not persisted. Collisions make heat approximate. Every 100,000 completed hits or misses, the triggering reader halves the counters using atomic compare-and-swap; concurrent decay is approximate and adds work to that reader.
+
+### 10.3 Crash-state matrix
 
 | Crash / Failure Point | State on Disk | Behavior on Next `Open()` / Running Instance |
 |---|---|---|
@@ -498,6 +520,7 @@ Recovery never scans arbitrary bytes looking for a next record.
 | `.compact` written, `Sync()` fails | Old `data.log` intact; unsynced `.compact` exists | Running DB cleans temp file and remains usable; if process crashed, next `Open()` deletes orphan `.compact` and recovers intact `data.log`. |
 | `.compact` synced, `Rename` fails | Old `data.log` intact; valid `.compact` exists | Unix: running DB removes `.compact` and remains usable. Windows: active handle was closed before replace, so running DB enters `failed`. Next `Open()` removes orphan `.compact` and recovers intact `data.log`. |
 | `Rename` succeeds, `SyncDir` or reopen fails | New compacted `data.log` is in place | Running DB enters terminal `failed` state; next `Open()` recovers the compacted `data.log` cleanly. |
+| `Rename` succeeds but closing the old Unix handle fails | New compacted `data.log` is in place; the old index has not been installed for it | Running DB enters terminal `failed` state; close and reopen to recover the published log. |
 | Orphan `.compact` left from prior crash | `data.log` intact; stale `.compact` exists | `Open()` deletes `<log path>.compact` after acquiring `<log path>.lock`. |
 
 ## 11. Write Durability and Failure Handling
@@ -533,7 +556,7 @@ Outcome rules:
 
 ### 12.1 In-process concurrency model
 
-One `DB` instance serializes concurrent goroutine calls with a single mutex (`db.mu`). Upgrading `db.mu` to `sync.RWMutex` for parallel `Get()` paths is planned for V2.1.0.
+`db.mu` is an `RWMutex`. `Get` and `Stats` hold a read lock, while mutations, `Close`, and the snapshot and publish portions of compaction use the write lock. Get counts and heat counters are atomic. Readers and writers can run during pre-copy, but final delta replay and publication are exclusive.
 
 ### 12.2 Single-instance locking
 
@@ -541,7 +564,7 @@ Enforced on `<log path>.lock` via an in-process canonical-path map (case-folded 
 
 ### 12.3 Close semantics
 
-Closing holds `db.mu`, marks the instance closed, closes the log, and releases the lock even if closing the log fails. Repeated `Close()` calls return `nil`.
+`Close` cancels and waits for the optional scheduler, then waits for any active compaction. It locks, marks the DB closed, closes the log, and releases the file lock even if log closure fails. Repeated calls return `nil`.
 
 ## 13. Historical Note: Index Snapshots (Removed in V1.1.0)
 
@@ -558,18 +581,19 @@ Correctness is verified under standard runs and `go test -race ./...`:
 * **Unit & API suites:** `record_test.go`, `log_test.go`, `index_test.go`, `db_test.go`, `recovery_test.go`, `lock_test.go`, `stats_test.go`, and `cmd/kminv/repl_test.go`.
 * **Fault-injection suites:** `fault_injection_test.go` (mutation partial writes, short writes, sync failures, rollback failures, ambiguous write outcomes) and `compact_test.go` (full compaction crash-state matrix across Unix and Windows replace semantics).
 * **Model-checked verifiable recovery (`verifiable_recovery_test.go`):** `TestVerifiableRecoveryMatrix` drives randomized `Set`, overwrite, empty-value `Set`, `Delete`, and `Compact` sequences across 10 crash scenarios × 3 deterministic `math/rand/v2` seeds (30 subtests) using `storageFS`. After simulating an abrupt crash, it reopens the database on the real OS filesystem and asserts exact equality against a two-state reference oracle (`committed` or, for ambiguous sync+rollback crashes, `committed + inFlight`), then runs post-crash mutations and `Compact()` to confirm ongoing integrity.
+* **Online compaction:** race-tested readers and writers, concurrent mutations at injected failure points, scheduler cancellation and errors, and subprocess termination at snapshot sync, final sync, and publication boundaries. Process termination tests do not simulate power loss.
 
 ### 15.1 Benchmarks (`db_bench_test.go`)
 
 Run with:
 
 ```
-go test -run='^$' -bench='.' -benchmem -count=6 .
+go test -run='^$' -bench='.' -benchmem -count=6 -timeout=0 .
 ```
 
 The suite uses `for b.Loop()` (Go 1.24+) and reports `MB-disk`, `%-bloat`, `MB-reclaimed`, `heap-bytes/key`, and `p50/p95/p99-us` via `b.ReportMetric`.
 
-**V2.0.0 observed results** (`windows/amd64`, `13th Gen Intel(R) Core(TM) i7-13700HX`, `-count=6`, 16-byte keys, 256-byte values unless noted):
+**V1.1.0 vs. V2.0.0 observed results** (`windows/amd64`, `13th Gen Intel(R) Core(TM) i7-13700HX`, `-count=6`, 16-byte keys, 256-byte values unless noted):
 
 | Benchmark | V1.1.0 Baseline | V2.0.0 (`-count=6`) |
 |---|---|---|
@@ -586,6 +610,28 @@ The suite uses `for b.Loop()` (Go 1.24+) and reports `MB-disk`, `%-bloat`, `MB-r
 | `BenchmarkDBOverwriteHotKeyChurn` (`Open`, before → after) | — | 7.96–11.35 ms (3.03 MB, 90.9% bloat) → 1.37–1.63 ms (0.28 MB, 0% bloat) |
 | `BenchmarkDBDeleteHeavyOpen` (`Open`, before → after) | — | 4.82–14.16 ms (3.01 MB, 81.7% bloat) → 0.82–0.95 ms (0.55 MB, 0% bloat) |
 | `BenchmarkDBCompact` (10k / 50k / 100k live, 50% bloat) | — | 61–68 ms (2.76 MB) / 255–304 ms (13.78 MB) / 533–603 ms (27.56 MB reclaimed) |
+
+**V2.0.0 Linux baseline** (`linux/amd64` on WSL2 ext4, `13th Gen Intel(R) Core(TM) i7-13700HX`, `-count=6`; recorded for nanosecond `clock_gettime` percentile accuracy and V2.1.0+ `benchstat` diffs):
+
+| Benchmark | V2.0.0 Linux/WSL2 (`-count=6`) |
+|---|---|
+| `BenchmarkDBSet` | 0.77–1.38 ms/op; 1,024–1,027 B/op; 6 allocs |
+| `BenchmarkDBGetExisting` | 0.51–0.65 µs/op; 592 B/op; 3 allocs |
+| `BenchmarkDBGetMissing` | 23.81–28.47 ns/op; 0 B/op; 0 allocs |
+| `BenchmarkDBDeleteExisting` | 0.90–1.42 ms/op; 480 B/op; 4 allocs |
+| `BenchmarkDBGetScaling` (1k / 10k / 100k) | 0.63–0.76 / 0.71–0.86 / 0.67–0.92 µs |
+| `BenchmarkDBGetValueSizes` (64 B: 1k / 10k / 100k) | 0.57–0.73 / 0.52–0.67 / 0.57–0.68 µs; 192 B/op; 3 allocs |
+| `BenchmarkDBGetValueSizes` (4 KB: 1k / 10k / 100k) | 3.52–4.16 / 3.39–4.03 / 2.68–4.13 µs; 8,976 B/op; 3 allocs |
+| `BenchmarkDBIndexHeapPerKey` (1k / 10k / 100k) | ~68.0 / ~59.8 / ~51.0 B/key |
+| `BenchmarkDBOpen` (1k / 10k / 100k keys) | 0.35–0.59 ms / 4.52–6.39 ms / 44.24–61.77 ms |
+| `BenchmarkDBOpenDeadBytesSweep` (0% / 50% / 80% dead) | 4.67–6.52 ms / 9.73–12.71 ms / 20.51–30.79 ms |
+| `BenchmarkDBOverwriteHotKeyChurn` (`Open`, before → after) | 3.57–4.18 ms (3.03 MB, 90.9% bloat) → 0.44–0.54 ms (0.28 MB, 0% bloat) |
+| `BenchmarkDBDeleteHeavyOpen` (`Open`, before → after) | 4.51–6.71 ms (3.01 MB, 81.7% bloat) → 0.80–1.01 ms (0.55 MB, 0% bloat) |
+| `BenchmarkDBMixedWorkload` (80r/20w uniform / zipf) | p50 1.50–1.90 µs, p95 1.02–1.89 ms, p99 1.56–4.24 ms / p50 1.29–1.54 µs, p95 0.99–1.70 ms, p99 1.59–3.68 ms |
+| `BenchmarkDBMixedWorkload` (95r/5w uniform / zipf) | p50 0.83–1.03 µs, p95 444–590 µs, p99 1.29–2.82 ms / p50 0.64–0.84 µs, p95 394–562 µs, p99 1.30–2.15 ms |
+| `BenchmarkDBCompact` (10k / 50k / 100k live, 50% bloat) | 16–19 ms (2.76 MB) / 84–107 ms (13.78 MB) / 161–189 ms (27.56 MB reclaimed) |
+
+V2.1.0 also includes opt-in GB-scale tests in `scale_test.go`, `cache_compare_linux_test.go`, and `foreground_compare_test.go`. The cache test compares the same Zipfian trace across random and heat-packed layouts and reports process storage reads and system-wide swap counters. Its Linux eviction hint is advisory, and WSL guest storage reads can be served by the host cache. Exploratory runs are workload-specific and are not a general performance guarantee; run the tests on the target system before drawing conclusions.
 
 ## 16. Implementation Summary
 
@@ -606,7 +652,13 @@ The suite uses `for b.Loop()` (Go 1.24+) and reports `MB-disk`, `%-bloat`, `MB-r
 * Added `storageFS` (`fs.go`, `fs_unix.go`, `fs_windows.go`) and crash-safe synchronous `Compact()` (`compact.go`) with orphan `.compact` cleanup and full crash-state matrix coverage (`compact_test.go`).
 * Added `TestVerifiableRecoveryMatrix` (`verifiable_recovery_test.go`), testing 30 seeded differential crash cases across mutation and compaction fault points.
 * Added `DB.Stats()`, `Stats.Sub()`, and CLI `COMPACT` / `STATS` commands.
-* Migrated `db_bench_test.go` to `b.Loop()` with workload-driven compaction, bloat-sweep, and mixed Zipfian benchmarks.
+* Migrated `db_bench_test.go` to `b.Loop()` with workload-driven compaction, bloat-sweep, and mixed Zipfian benchmarks across Windows and Linux (WSL2).
+
+### V2.1.0 — Online Compaction and Concurrent Reads (In Development)
+
+* Added parallel reads, atomic read metrics, and bounded read-heat tracking.
+* Added heat-sorted paced pre-copy, delta replay, and opt-in automatic compaction.
+* Added concurrency, fault, process-termination, and large-scale comparison tests. WSL race tests and the native Windows database test suite have passed; macOS test binaries have been cross-compiled but not run on macOS.
 
 ## 17. Repository Structure
 
@@ -624,6 +676,8 @@ kminv/
 ├── record.go
 ├── log.go
 ├── compact.go
+├── sketch.go
+├── auto_compact.go
 ├── stats.go
 ├── fs.go
 ├── fs_unix.go
@@ -639,6 +693,12 @@ kminv/
 ├── lock_test.go
 ├── fault_injection_test.go
 ├── compact_test.go
+├── sketch_test.go
+├── auto_compact_test.go
+├── online_crash_test.go
+├── scale_test.go
+├── foreground_compare_test.go
+├── cache_compare_linux_test.go
 ├── verifiable_recovery_test.go
 ├── stats_test.go
 ├── db_bench_test.go
@@ -649,10 +709,11 @@ kminv/
 
 ## 18. Design Risks and Trade-offs
 
-* **Stop-the-world compaction (V2.0.0):** `Compact()` holds `db.mu` for the duration of the rewrite (533–603 ms for 100k live keys). **Decision:** Establish crash-safe compaction and verifiable recovery first; V2.1.0 will introduce paced online pre-copy + delta catch-up compaction.
-* **Single mutex:** Holding `db.mu` across reads and writes keeps concurrency simple and race-free. **Decision:** Upgrade to `sync.RWMutex` for parallel `Get()` in V2.1.0.
-* **Synchronous writes:** Calling `File.Sync` per mutation limits write throughput (~0.11–0.26 ms/op) in exchange for a clear durability boundary.
-* **Disk read per lookup:** Keeping values out of RAM holds index memory to ~51.0 B/key at 100k keys while 1-syscall `Get()` keeps lookups at ~3 µs from OS page cache.
+* **Online compaction pauses:** Snapshot cloning and final delta replay, sync, rename, reopen, and old-handle close require exclusive access. A large delta or slow filesystem can still produce long pauses. An initial snapshot sync outside the lock reduces the amount of dirty data left for the final sync, at the cost of an additional sync and a potentially larger delta.
+* **Pacing:** The average-rate limiter is simple but allows catch-up bursts following stalls. Manual compaction targets 50 MiB/s; auto-compaction is configurable. Slower pre-copy can increase the final delta.
+* **Read heat:** A fixed 64 KiB approximate sketch avoids per-key growth; collisions and non-atomic whole-sketch decay can affect ordering. Decay adds work to the read that triggers it.
+* **Synchronous writes:** Calling `File.Sync` per mutation limits write throughput (~0.11–0.26 ms/op on native Windows; ~0.77–1.42 ms/op on WSL2 `.vhdx`) in exchange for a clear durability boundary.
+* **Disk read per lookup:** Keeping values out of RAM holds index memory to ~51.0 B/key at 100k keys while 1-syscall `Get()` keeps lookups at ~3 µs on Windows and ~0.5–0.9 µs on Linux from the OS page cache.
 * **Local-filesystem locking and directory durability:** OS file locking (`flock` / `LockFileEx`) is reliable on local filesystems but not guaranteed across NFS/SMB. Parent-directory syncing is performed during Unix compaction replacement, not initial file creation.
 
 ## 19. Definition of Done for V2.0.0
@@ -662,11 +723,11 @@ kminv/
 * [x] Synchronous crash-safe `Compact()` with atomic cross-OS publish, orphan `.compact` cleanup on `Open()`, and full crash-state matrix tests.
 * [x] `storageFS` seam and `TestVerifiableRecoveryMatrix` passing all 30 seeded crash scenarios under `-race`.
 * [x] Zero-I/O `DB.Stats()`, `Stats.Sub()`, and CLI `COMPACT` / `STATS` commands with test coverage.
-* [x] Workload-driven benchmark suite (`b.Loop()`, `-count=6`) validating V1.1.0 → V2.0.0 deltas.
+* [x] Workload-driven benchmark suite (`b.Loop()`, `-count=6`) validating V1.1.0 → V2.0.0 deltas on Windows plus a Linux/WSL2 baseline for V2.1.0+.
 * [x] `go test -race ./...` passes and cross-OS builds (`linux/amd64`, `darwin/arm64`, `darwin/amd64`, `windows/amd64`) succeed.
 
-## 20. Final Design Summary
+## 20. Design Summary
 
-kminv V2.0.0 is an embedded, single-instance key-value storage engine built around an append-only CRC-32 binary log and a bit-packed in-memory hash index.
+kminv V2.1.0 is an embedded, single-instance key-value storage engine built around an append-only CRC-32 binary log and a bit-packed in-memory hash index.
 
-The log remains authoritative and is rebuilt via buffered sequential replay on startup. Single-instance locking prevents concurrent corruption, mutations are synchronized before updating the index, failed writes roll back or enter a terminal failed state, `Compact()` reclaims dead space atomically across Unix and Windows, and `Stats()` exposes live storage and recovery telemetry without disk overhead.
+The log remains authoritative and is rebuilt via buffered sequential replay on startup. Single-instance locking prevents concurrent corruption; mutations are synchronized before updating the index; failed writes roll back or enter a terminal failed state. Reads run concurrently, and heat-sorted online compaction copies while foreground operations continue, then reconciles the delta and publishes under an exclusive lock. Automatic compaction is opt-in.
