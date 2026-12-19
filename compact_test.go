@@ -57,6 +57,52 @@ func (f *faultFS) NeedsCloseBeforeRename() bool {
 
 func boolPtr(v bool) *bool { return &v }
 
+func TestCompactFinalSyncFailureKeepsOriginalLog(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "data.log")
+	fs := &faultFS{base: osStorageFS{}}
+	fs.onOpenFile = func(name string, flag int, perm os.FileMode) (storageFile, error) {
+		file, err := fs.base.OpenFile(name, flag, perm)
+		if err != nil || name != path+".compact" {
+			return file, err
+		}
+		count := 0
+		return &faultFile{base: file, onSync: func() error {
+			count++
+			if count == 2 {
+				return errors.New("injected final sync failure")
+			}
+			return file.Sync()
+		}}, nil
+	}
+	db, err := openWithFS(fs, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.Set([]byte("key"), []byte("value")); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.compact(0); err == nil {
+		t.Fatal("expected final sync failure")
+	}
+	value, ok, err := db.Get([]byte("key"))
+	if err != nil || !ok || string(value) != "value" {
+		t.Fatalf("Get after failed compaction = %q, %t, %v", value, ok, err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	value, ok, err = reopened.Get([]byte("key"))
+	if err != nil || !ok || string(value) != "value" {
+		t.Fatalf("reopened Get = %q, %t, %v", value, ok, err)
+	}
+}
+
 func TestCompactOldLogCloseFailureMarksDatabaseFailed(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "data.log")
 	db := openTestDB(t, path)

@@ -173,6 +173,21 @@ func (db *DB) compactContext(ctx context.Context, maxBytesPerSecond int64) error
 		writeOffset += int64(size)
 	}
 
+	// Push the snapshot to storage before taking the exclusive lock. The final
+	// sync below remains necessary for delta records appended during the copy.
+	if err := bw.Flush(); err != nil {
+		cleanupTemp()
+		return fmt.Errorf("compact flush snapshot: %w", err)
+	}
+	if err := compactFile.Sync(); err != nil {
+		cleanupTemp()
+		return fmt.Errorf("compact sync snapshot: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		cleanupTemp()
+		return err
+	}
+
 	db.mu.Lock()
 	defer db.mu.Unlock()
 	if db.failed != nil {
