@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"time"
 )
 
@@ -30,18 +31,46 @@ func (w *offsetWriter) Write(p []byte) (int, error) {
 // atomically replaces the active log file.
 func (db *DB) Compact() error {
 	db.mu.Lock()
-	defer db.mu.Unlock()
 
 	if db.closed {
+		db.mu.Unlock()
 		return fmt.Errorf("database is closed")
 	}
 	if db.failed != nil {
-		return fmt.Errorf("database has failed: %w", db.failed)
+		err := db.failed
+		db.mu.Unlock()
+		return fmt.Errorf("database has failed: %w", err)
 	}
+	if db.compacting != nil {
+		db.mu.Unlock()
+		return fmt.Errorf("compaction already running")
+	}
+	db.compacting = make(chan struct{})
+	defer func() {
+		db.mu.Lock()
+		close(db.compacting)
+		db.compacting = nil
+		db.mu.Unlock()
+	}()
 
 	start := time.Now()
 	bytesBefore := db.fileSize
+	cutoff := db.fileSize
+	source := db.log
 	compactPath := db.log.path + ".compact"
+	type compactEntry struct {
+		key   string
+		entry uint64
+		heat  uint32
+	}
+	entries := make([]compactEntry, 0, len(db.index))
+	for key, entry := range db.index {
+		entries = append(entries, compactEntry{key: key, entry: entry})
+	}
+	db.mu.Unlock()
+	for i := range entries {
+		entries[i].heat = db.heat.estimate([]byte(entries[i].key))
+	}
 
 	compactFile, err := db.fs.OpenFile(compactPath, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o644)
 	if err != nil {
@@ -63,13 +92,20 @@ func (db *DB) Compact() error {
 		return fmt.Errorf("compact write header: %w", err)
 	}
 
-	newIndex := make(map[string]uint64, len(db.index))
+	newIndex := make(map[string]uint64, len(entries))
 	writeOffset := int64(logHeaderSize)
 	var newLiveBytes int64
 
-	for key, entry := range db.index {
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].heat != entries[j].heat {
+			return entries[i].heat > entries[j].heat
+		}
+		return entries[i].key < entries[j].key
+	})
+	for _, item := range entries {
+		key, entry := item.key, item.entry
 		offset, size := unpackIndexEntry(entry)
-		data, err := db.log.readRecordAt(offset, size)
+		data, err := source.readRecordAt(offset, size)
 		if err != nil {
 			cleanupTemp()
 			return fmt.Errorf("compact read record at offset %d: %w", offset, err)
@@ -103,6 +139,58 @@ func (db *DB) Compact() error {
 		writeOffset += int64(size)
 	}
 
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	if db.failed != nil {
+		cleanupTemp()
+		return fmt.Errorf("database has failed: %w", db.failed)
+	}
+	// Replay all committed mutations appended since the snapshot.
+	for offset := cutoff; offset < db.fileSize; {
+		var prefix [4]byte
+		if _, err := source.file.ReadAt(prefix[:], offset); err != nil {
+			cleanupTemp()
+			return fmt.Errorf("compact read delta length: %w", err)
+		}
+		length := binary.BigEndian.Uint32(prefix[:])
+		if length < 13 || length > maxRecordLength || int64(length)+4 > db.fileSize-offset {
+			cleanupTemp()
+			return fmt.Errorf("compact invalid delta record at offset %d", offset)
+		}
+		size := length + 4
+		data, err := source.readRecordAt(offset, size)
+		if err != nil {
+			cleanupTemp()
+			return fmt.Errorf("compact read delta: %w", err)
+		}
+		record, err := decodeRecord(data)
+		if err != nil {
+			cleanupTemp()
+			return fmt.Errorf("compact decode delta: %w", err)
+		}
+		key := string(record.Key)
+		if old, ok := newIndex[key]; ok {
+			_, oldSize := unpackIndexEntry(old)
+			newLiveBytes -= int64(oldSize)
+			delete(newIndex, key)
+		}
+		if record.Op == OpSet {
+			entry, err := packIndexEntry(writeOffset, size)
+			if err != nil {
+				cleanupTemp()
+				return fmt.Errorf("compact pack delta: %w", err)
+			}
+			newIndex[key] = entry
+			newLiveBytes += int64(size)
+		}
+		if _, err := bw.Write(data); err != nil {
+			cleanupTemp()
+			return fmt.Errorf("compact write delta: %w", err)
+		}
+		writeOffset += int64(size)
+		offset += int64(size)
+	}
+	bytesBefore = db.fileSize
 	if err := bw.Flush(); err != nil {
 		cleanupTemp()
 		return fmt.Errorf("compact flush temp log: %w", err)

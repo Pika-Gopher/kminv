@@ -9,12 +9,12 @@ import (
 )
 
 type faultFS struct {
-	base           storageFS
-	onOpenFile     func(name string, flag int, perm os.FileMode) (storageFile, error)
-	onRename       func(oldpath, newpath string) error
-	onRemove       func(name string) error
-	onSyncDir      func(dir string) error
-	overrideClose  *bool
+	base          storageFS
+	onOpenFile    func(name string, flag int, perm os.FileMode) (storageFile, error)
+	onRename      func(oldpath, newpath string) error
+	onRemove      func(name string) error
+	onSyncDir     func(dir string) error
+	overrideClose *bool
 }
 
 func (f *faultFS) OpenFile(name string, flag int, perm os.FileMode) (storageFile, error) {
@@ -53,6 +53,90 @@ func (f *faultFS) NeedsCloseBeforeRename() bool {
 }
 
 func boolPtr(v bool) *bool { return &v }
+
+func TestCompactReplaysConcurrentMutations(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "data.log")
+	started, resume := make(chan struct{}), make(chan struct{})
+	fs := &faultFS{base: osStorageFS{}}
+	fs.onOpenFile = func(name string, flag int, perm os.FileMode) (storageFile, error) {
+		if name == path+".compact" {
+			close(started)
+			<-resume
+		}
+		return fs.base.OpenFile(name, flag, perm)
+	}
+	db, err := openWithFS(fs, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for _, key := range []string{"change", "delete"} {
+		if err := db.Set([]byte(key), []byte("old")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	done := make(chan error, 1)
+	go func() { done <- db.Compact() }()
+	<-started
+	if err := db.Set([]byte("change"), []byte("new")); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Delete([]byte("delete")); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Set([]byte("added"), []byte("new")); err != nil {
+		t.Fatal(err)
+	}
+	close(resume)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"change", "added"} {
+		value, ok, err := db.Get([]byte(key))
+		if err != nil || !ok || string(value) != "new" {
+			t.Fatalf("Get(%s) = %q, %t, %v", key, value, ok, err)
+		}
+	}
+	if _, ok, err := db.Get([]byte("delete")); err != nil || ok {
+		t.Fatalf("deleted key: %t, %v", ok, err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	value, ok, err := reopened.Get([]byte("change"))
+	if err != nil || !ok || string(value) != "new" {
+		t.Fatalf("reopened Get = %q, %t, %v", value, ok, err)
+	}
+	if _, ok, err := reopened.Get([]byte("delete")); err != nil || ok {
+		t.Fatalf("reopened deleted key: %t, %v", ok, err)
+	}
+}
+
+func TestCompactPacksHotKeysFirst(t *testing.T) {
+	db := openTestDB(t, filepath.Join(t.TempDir(), "data.log"))
+	for _, key := range []string{"cold", "hot"} {
+		if err := db.Set([]byte(key), []byte("value")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 0; i < 10; i++ {
+		if _, _, err := db.Get([]byte("hot")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Compact(); err != nil {
+		t.Fatal(err)
+	}
+	offset, _ := unpackIndexEntry(db.index["hot"])
+	if offset != logHeaderSize {
+		t.Fatalf("hot key offset = %d, want %d", offset, logHeaderSize)
+	}
+}
 
 func TestCompactReclaimsDeadBytesAndPersists(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "data.log")
@@ -258,9 +342,9 @@ func TestCompactFaultSyncKeepsDBUsable(t *testing.T) {
 
 func TestCompactFaultRenameFailureModes(t *testing.T) {
 	for _, tc := range []struct {
-		name           string
-		closeBefore    bool
-		wantFailed     bool
+		name        string
+		closeBefore bool
+		wantFailed  bool
 	}{
 		{name: "unix-style keeps handle open", closeBefore: false, wantFailed: false},
 		{name: "windows-style closes handle first", closeBefore: true, wantFailed: true},

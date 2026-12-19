@@ -33,12 +33,14 @@ type DB struct {
 	lastBytesAfterCompact  int64
 
 	gets    atomic.Int64
+	heat    heatSketch
 	sets    int64
 	deletes int64
 
-	mu     sync.RWMutex
-	closed bool
-	failed error
+	mu         sync.RWMutex
+	compacting chan struct{}
+	closed     bool
+	failed     error
 
 	syncLog     func() error
 	truncateLog func(int64) error
@@ -91,6 +93,12 @@ func (db *DB) setLog(log *logFile) {
 
 func (db *DB) Close() error {
 	db.mu.Lock()
+	for db.compacting != nil {
+		done := db.compacting
+		db.mu.Unlock()
+		<-done
+		db.mu.Lock()
+	}
 	defer db.mu.Unlock()
 
 	if db.closed {
@@ -118,7 +126,7 @@ func (db *DB) Get(key []byte) ([]byte, bool, error) {
 
 	entry, ok := db.index[string(key)]
 	if !ok {
-		db.gets.Add(1)
+		db.recordGet(nil, false)
 		return nil, false, nil
 	}
 	offset, size := unpackIndexEntry(entry)
@@ -138,7 +146,7 @@ func (db *DB) Get(key []byte) ([]byte, bool, error) {
 		return nil, false, fmt.Errorf("indexed record at offset %d has a different key", offset)
 	}
 
-	db.gets.Add(1)
+	db.recordGet(key, true)
 	return record.Value, true, nil
 }
 
