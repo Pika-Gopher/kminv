@@ -30,8 +30,8 @@ type Stats struct {
 // Stats returns an instantaneous point-in-time snapshot of database metrics
 // without performing disk I/O.
 func (db *DB) Stats() Stats {
-	db.mu.Lock()
-	defer db.mu.Unlock()
+	db.mu.RLock()
+	defer db.mu.RUnlock()
 
 	dead := db.deadBytes()
 	payload := db.fileSize - logHeaderSize
@@ -56,7 +56,7 @@ func (db *DB) Stats() Stats {
 		LastBytesBeforeCompact: db.lastBytesBeforeCompact,
 		LastBytesAfterCompact:  db.lastBytesAfterCompact,
 
-		Gets:    db.gets,
+		Gets:    db.gets.Load(),
 		Sets:    db.sets,
 		Deletes: db.deletes,
 	}

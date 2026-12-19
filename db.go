@@ -6,9 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"sync"
-	"time"
 	"os"
+	"sync"
+	"sync/atomic"
+	"time"
 )
 
 const recoveryBufSize = 128 * 1024
@@ -31,11 +32,11 @@ type DB struct {
 	lastBytesBeforeCompact int64
 	lastBytesAfterCompact  int64
 
-	gets    int64
+	gets    atomic.Int64
 	sets    int64
 	deletes int64
-	
-	mu     sync.Mutex
+
+	mu     sync.RWMutex
 	closed bool
 	failed error
 
@@ -105,8 +106,8 @@ func (db *DB) Close() error {
 }
 
 func (db *DB) Get(key []byte) ([]byte, bool, error) {
-	db.mu.Lock()
-	defer db.mu.Unlock()
+	db.mu.RLock()
+	defer db.mu.RUnlock()
 
 	if db.closed {
 		return nil, false, fmt.Errorf("database is closed")
@@ -117,7 +118,7 @@ func (db *DB) Get(key []byte) ([]byte, bool, error) {
 
 	entry, ok := db.index[string(key)]
 	if !ok {
-		db.gets++
+		db.gets.Add(1)
 		return nil, false, nil
 	}
 	offset, size := unpackIndexEntry(entry)
@@ -137,7 +138,7 @@ func (db *DB) Get(key []byte) ([]byte, bool, error) {
 		return nil, false, fmt.Errorf("indexed record at offset %d has a different key", offset)
 	}
 
-	db.gets++
+	db.gets.Add(1)
 	return record.Value, true, nil
 }
 
