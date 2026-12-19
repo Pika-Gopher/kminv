@@ -110,7 +110,7 @@ func (db *DB) Compact() error
 
 * On every `Get()` hit, hash the key into 4 row indices and atomically increment each slot (lock-free under `RLock()`).
 
-* Apply periodic counter halving (decay) every $K$ reads (e.g., every 100,000 `Get()` calls) so formerly hot keys cool down as workloads shift.
+* Apply periodic counter halving (decay) every $K$ completed hits or misses (currently 100,000) so formerly hot keys cool down as workloads shift.
 
 * Estimate key heat via $\min(\text{row}[0], \text{row}[1], \text{row}[2], \text{row}[3])$.
 
@@ -118,7 +118,7 @@ func (db *DB) Compact() error
 
 ### Execution Phases
 
-1. **Phase 1 — Snapshot (Exclusive `Lock()`, microseconds):**
+1. **Phase 1 — Snapshot (Exclusive `Lock()`, duration grows with live-key count):**
 
    * Reject if closed, failed, or another compaction is already running.
 
@@ -130,13 +130,13 @@ func (db *DB) Compact() error
 
    * Sort cloned live entries by descending Count-Min Sketch heat score so hot keys are packed contiguously starting at offset `12` and cold keys sit at the back.
 
-   * Stream live records from $[12, \text{cutoffOffset})$ into `<log path>.compact` through a configurable token-bucket I/O pacer (e.g., default 50 MB/s) to protect foreground p99 latency.
+   * Stream live records from $[12, \text{cutoffOffset})$ into `<log path>.compact` with an average-rate I/O limiter. Manual compaction targets 50 MiB/s; automatic compaction uses its configured `MaxBytesPerSec` (zero is unlimited). The limiter is not a token bucket: after a stall it may catch up above the target rate, and individual records can be written in bursts. It does not limit delta catch-up.
 
    * Foreground `Get`, `Set`, and `Delete` continue concurrently, appending new mutations at offsets $\ge \text{cutoffOffset}$.
 
    * Optionally apply best-effort OS page-cache hints (`posix_fadvise(POSIX_FADV_DONTNEED)` on Linux; `FILE_FLAG_SEQUENTIAL_SCAN` on Windows; no-op elsewhere) on compaction file descriptors.
 
-3. **Phase 3 — Delta Catch-Up & Atomic Swap (Exclusive `Lock()`, milliseconds):**
+3. **Phase 3 — Delta Catch-Up & Atomic Swap (Exclusive `Lock()`, duration depends on delta and storage latency):**
 
    * Sequentially scan $[\text{cutoffOffset}, \text{currentFileSize})$ from `data.log`, append delta records to `<log path>.compact`, and reconcile `newIndex` (applying overwrites and deletes that occurred during Phase 2).
 

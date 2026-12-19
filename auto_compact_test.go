@@ -1,10 +1,57 @@
 package kminv
 
 import (
+	"context"
+	"errors"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
 )
+
+func TestAutoCompactReportsBackgroundErrors(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "data.log")
+	failure := errors.New("injected compact creation failure")
+	fs := &faultFS{base: osStorageFS{}}
+	fs.onOpenFile = func(name string, flag int, perm os.FileMode) (storageFile, error) {
+		if name == path+".compact" {
+			return nil, failure
+		}
+		return fs.base.OpenFile(name, flag, perm)
+	}
+	db, err := openWithFS(fs, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	db.autoCancel = cancel
+	errs := make(chan error, 1)
+	cfg := AutoCompactConfig{MinFileSizeBytes: 1, SoftBloatRatio: .2, HardBloatRatio: .4, IdleWindow: time.Hour, CheckInterval: time.Millisecond, OnError: func(err error) {
+		select {
+		case errs <- err:
+		default:
+		}
+	}}
+	db.autoWG.Add(1)
+	go db.runAutoCompact(ctx, cfg)
+	defer db.Close()
+	for i := 0; i < 4; i++ {
+		if err := db.Set([]byte("key"), make([]byte, 1024)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	select {
+	case err := <-errs:
+		if !errors.Is(err, failure) {
+			t.Fatalf("callback error = %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("background error callback not invoked")
+	}
+	if _, ok, err := db.Get([]byte("key")); err != nil || !ok {
+		t.Fatalf("database unusable after pre-publish error: present=%t err=%v", ok, err)
+	}
+}
 
 func TestAutoCompactHardThreshold(t *testing.T) {
 	db, err := Open(filepath.Join(t.TempDir(), "data.log"), WithAutoCompact(AutoCompactConfig{
