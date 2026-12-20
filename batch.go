@@ -153,10 +153,17 @@ func (db *DB) commitCohort(cohort []*commitRequest) error {
 		return fmt.Errorf("stat log before commit: %w", err)
 	}
 	previousEnd := info.Size()
-	data := make([]byte, 0)
-	starts := make([]int64, len(cohort))
-	skipped := make([]bool, len(cohort))
-	overlay := make(map[string]bool)
+	var data []byte
+	var oneStart [1]int64
+	var oneSkipped [1]bool
+	starts := oneStart[:]
+	skipped := oneSkipped[:]
+	var overlay map[string]bool
+	if len(cohort) > 1 {
+		starts = make([]int64, len(cohort))
+		skipped = make([]bool, len(cohort))
+		overlay = make(map[string]bool)
+	}
 	for i, req := range cohort {
 		starts[i] = previousEnd + int64(len(data))
 		if req.singleDelete {
@@ -176,9 +183,15 @@ func (db *DB) commitCohort(cohort []*commitRequest) error {
 					return fmt.Errorf("commit index entry: %w", err)
 				}
 			}
-			overlay[string(record.Key)] = record.Op == OpSet
+			if overlay != nil {
+				overlay[string(record.Key)] = record.Op == OpSet
+			}
 		}
-		data = append(data, req.data...)
+		if len(cohort) == 1 {
+			data = req.data
+		} else {
+			data = append(data, req.data...)
+		}
 	}
 	if len(data) > 0 {
 		offset, err := db.log.appendRecord(data)

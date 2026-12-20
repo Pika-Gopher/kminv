@@ -430,7 +430,11 @@ func (db *DB) recoverTail(offset int64) error {
 // applyBatchRecords publishes a fully validated frame in record order.
 // The caller holds db.mu or is performing single-threaded recovery.
 func (db *DB) applyBatchRecords(records []Record, offsets []int, frameOffset int64) error {
-	entries := make([]uint64, len(records))
+	var singleEntry [1]uint64
+	entries := singleEntry[:]
+	if len(records) > 1 {
+		entries = make([]uint64, len(records))
+	}
 	for i, record := range records {
 		if record.Op == OpSet {
 			entry, err := packIndexEntry(frameOffset+int64(offsets[i]), uint32(17+len(record.Key)+len(record.Value)))

@@ -445,3 +445,440 @@ func TestBatchUnconfirmedRollbackIsOutcomeUnknown(t *testing.T) {
 		}
 	}
 }
+
+// TestUpgradeFaultMatrix checks that every failed upgrade remains reopenable
+// with all acknowledged v1 data, whether replacement happened or not.
+func TestUpgradeFaultMatrix(t *testing.T) {
+	for _, phase := range []string{"create", "header", "copy", "sync", "close", "rename", "directory-sync", "reopen"} {
+		t.Run(phase, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "db")
+			r1, err := encodeRecord(Record{Op: OpSet, Key: []byte("a"), Value: []byte("one")})
+			if err != nil {
+				t.Fatal(err)
+			}
+			r2, err := encodeRecord(Record{Op: OpSet, Key: []byte("b"), Value: []byte("two")})
+			if err != nil {
+				t.Fatal(err)
+			}
+			header := make([]byte, logHeaderSize)
+			copy(header, logMagic)
+			binary.BigEndian.PutUint32(header[8:], legacyLogVersion)
+			data := append(append(header, r1...), r2...)
+			if err := os.WriteFile(path, data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			injected := errors.New("injected " + phase)
+			fs := &faultFS{base: osStorageFS{}}
+			renamed := false
+			fs.onRename = func(old, new string) error {
+				if phase == "rename" {
+					return injected
+				}
+				err := fs.base.Rename(old, new)
+				if err == nil {
+					renamed = true
+				}
+				return err
+			}
+			fs.onSyncDir = func(dir string) error {
+				if phase == "directory-sync" {
+					return injected
+				}
+				return fs.base.SyncDir(dir)
+			}
+			fs.onOpenFile = func(name string, flags int, perm os.FileMode) (storageFile, error) {
+				if name == path && renamed && phase == "reopen" {
+					return nil, injected
+				}
+				if name == path+".upgrade" && phase == "create" {
+					return nil, injected
+				}
+				f, err := fs.base.OpenFile(name, flags, perm)
+				if err != nil || name != path+".upgrade" {
+					return f, err
+				}
+				return &faultFile{base: f,
+					onWriteAt: func(p []byte, off int64) (int, error) {
+						if (phase == "header" && off == 0) || (phase == "copy" && off >= logHeaderSize) {
+							n, _ := f.WriteAt(p[:len(p)/2], off)
+							return n, injected
+						}
+						return f.WriteAt(p, off)
+					},
+					onSync: func() error {
+						if phase == "sync" {
+							return injected
+						}
+						return f.Sync()
+					},
+					onClose: func() error {
+						err := f.Close()
+						if phase == "close" {
+							return injected
+						}
+						return err
+					},
+				}, nil
+			}
+			db, err := openWithFS(fs, path)
+			if err == nil {
+				db.Close()
+				t.Fatal("expected injected failure")
+			}
+			db, err = Open(path)
+			if err != nil {
+				t.Fatalf("reopen: %v", err)
+			}
+			defer db.Close()
+			for key, expected := range map[string]string{"a": "one", "b": "two"} {
+				value, ok, err := db.Get([]byte(key))
+				if err != nil || !ok || string(value) != expected {
+					t.Fatalf("%s = %q, %v, %v", key, value, ok, err)
+				}
+			}
+		})
+	}
+}
+
+func TestGroupCommitPreservesAdmissionOrderAcrossRequestTypes(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	original := db.syncLog
+	started, release := make(chan struct{}), make(chan struct{})
+	calls := 0
+	db.syncLog = func() error {
+		calls++
+		if calls == 1 {
+			close(started)
+			<-release
+		}
+		return original()
+	}
+	first := make(chan error, 1)
+	go func() { first <- db.Set([]byte("anchor"), []byte("v")) }()
+	<-started
+	results := make(chan error, 3)
+	ops := []func() error{
+		func() error { return db.Set([]byte("key"), []byte("one")) },
+		func() error {
+			b := NewWriteBatch()
+			b.Delete([]byte("key"))
+			b.Set([]byte("key"), []byte("two"))
+			return db.Write(b)
+		},
+		func() error { return db.Delete([]byte("key")) },
+	}
+	for i, op := range ops {
+		go func(f func() error) { results <- f() }(op)
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			db.commitMu.Lock()
+			n := len(db.commitQueue)
+			db.commitMu.Unlock()
+			if n == i+1 {
+				break
+			}
+			if time.Now().After(deadline) {
+				close(release)
+				t.Fatal("request did not queue")
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	close(release)
+	if err := <-first; err != nil {
+		t.Fatal(err)
+	}
+	for range ops {
+		if err := <-results; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, ok, err := db.Get([]byte("key")); err != nil || ok {
+		t.Fatalf("final key: %v %v", ok, err)
+	}
+	if calls != 2 {
+		t.Fatalf("syncs = %d, want 2", calls)
+	}
+}
+
+func TestBatchValidationRejectsEntireBatch(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "db")
+	db, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := NewWriteBatch()
+	b.Set([]byte("valid"), []byte("value"))
+	b.Set(make([]byte, int(maxKeyLength)+1), []byte("invalid"))
+	if err := db.Write(b); err == nil {
+		t.Fatal("expected validation error")
+	}
+	after, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Size() != before.Size() {
+		t.Fatal("invalid batch appended data")
+	}
+	if _, ok, err := db.Get([]byte("valid")); err != nil || ok {
+		t.Fatalf("partial batch visible: %v %v", ok, err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, ok, err := db.Get([]byte("valid")); err != nil || ok {
+		t.Fatalf("partial batch recovered: %v %v", ok, err)
+	}
+}
+
+func TestQueueBackpressureWakesOnClose(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := db.syncLog
+	started, release := make(chan struct{}), make(chan struct{})
+	calls := 0
+	db.syncLog = func() error {
+		calls++
+		if calls == 1 {
+			close(started)
+			<-release
+		}
+		return original()
+	}
+	first := make(chan error, 1)
+	go func() { first <- db.Set([]byte("first"), []byte("value")) }()
+	<-started
+	batch := NewWriteBatch()
+	for i := 0; i < maxQueuedCommitOps; i++ {
+		batch.Set([]byte("key"), []byte("value"))
+	}
+	batchDone := make(chan error, 1)
+	go func() { batchDone <- db.Write(batch) }()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		db.commitMu.Lock()
+		n := db.commitOps
+		db.commitMu.Unlock()
+		if n == maxQueuedCommitOps {
+			break
+		}
+		if time.Now().After(deadline) {
+			close(release)
+			t.Fatal("batch did not fill queue")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	blocked := make(chan error, 1)
+	go func() { blocked <- db.Set([]byte("blocked"), []byte("value")) }()
+	select {
+	case err := <-blocked:
+		close(release)
+		t.Fatalf("request returned while queue full: %v", err)
+	case <-time.After(25 * time.Millisecond):
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- db.Close() }()
+	select {
+	case err := <-blocked:
+		if err == nil {
+			close(release)
+			t.Fatal("blocked request succeeded after close")
+		}
+	case <-time.After(5 * time.Second):
+		close(release)
+		t.Fatal("blocked request not woken by close")
+	}
+	close(release)
+	if err := <-first; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-batchDone; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-closed; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestBatchPartialWriteFailureMatrix(t *testing.T) {
+	records := []Record{{Op: OpSet, Key: []byte("one"), Value: []byte("first")}, {Op: OpSet, Key: []byte("two"), Value: []byte("second")}}
+	frame, _, err := encodeBatchFrame(records)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, cut := range []int{0, 1, 4, batchFrameHeaderSize, len(frame) - 1, len(frame)} {
+		for _, rollbackFails := range []bool{false, true} {
+			t.Run(fmt.Sprintf("cut=%d/rollbackFails=%v", cut, rollbackFails), func(t *testing.T) {
+				path := filepath.Join(t.TempDir(), "db")
+				db, err := Open(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := db.Set([]byte("stable"), []byte("old")); err != nil {
+					t.Fatal(err)
+				}
+				base := db.log.file
+				writeErr, truncateErr := errors.New("injected partial write"), errors.New("injected rollback failure")
+				db.log.file = &faultFile{base: base, onWriteAt: func(p []byte, off int64) (int, error) {
+					if len(p) != len(frame) {
+						return 0, fmt.Errorf("unexpected write size %d", len(p))
+					}
+					n, err := base.WriteAt(p[:cut], off)
+					if err != nil {
+						return n, err
+					}
+					return n, writeErr
+				}}
+				if rollbackFails {
+					db.truncateLog = func(int64) error { return truncateErr }
+				}
+				b := NewWriteBatch()
+				for _, r := range records {
+					b.Set(r.Key, r.Value)
+				}
+				err = db.Write(b)
+				if !errors.Is(err, writeErr) || rollbackFails && !errors.Is(err, truncateErr) {
+					t.Fatalf("write error: %v", err)
+				}
+				if (db.failed != nil) != rollbackFails {
+					t.Fatalf("failed state = %v", db.failed)
+				}
+				if err := db.Close(); err != nil {
+					t.Fatal(err)
+				}
+				db, err = Open(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer db.Close()
+				if value, ok, err := db.Get([]byte("stable")); err != nil || !ok || string(value) != "old" {
+					t.Fatalf("stable: %q %v %v", value, ok, err)
+				}
+				want := rollbackFails && cut == len(frame)
+				for _, r := range records {
+					value, ok, err := db.Get(r.Key)
+					if err != nil || ok != want || ok && string(value) != string(r.Value) {
+						t.Fatalf("%s: %q %v %v want present=%v", r.Key, value, ok, err, want)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestCohortPartialWriteRecoveryOfIndependentUnits(t *testing.T) {
+	single := Record{Op: OpSet, Key: []byte("single"), Value: []byte("yes")}
+	singleData, err := encodeRecord(single)
+	if err != nil {
+		t.Fatal(err)
+	}
+	batchRecords := []Record{{Op: OpSet, Key: []byte("a"), Value: []byte("yes")}, {Op: OpSet, Key: []byte("b"), Value: []byte("yes")}}
+	frame, offsets, err := encodeBatchFrame(batchRecords)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []int{0, len(singleData) - 1, len(singleData), len(singleData) + batchFrameHeaderSize, len(singleData) + len(frame) - 1, len(singleData) + len(frame)} {
+		t.Run(fmt.Sprintf("cut=%d", n), func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "db")
+			db, err := Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			base := db.log.file
+			db.log.file = &faultFile{base: base, onWriteAt: func(p []byte, off int64) (int, error) {
+				written, err := base.WriteAt(p[:n], off)
+				if err != nil {
+					return written, err
+				}
+				return written, errors.New("injected partial cohort")
+			}}
+			db.truncateLog = func(int64) error { return errors.New("injected rollback failure") }
+			reqs := []*commitRequest{{data: singleData, records: []Record{single}, offsets: []int{0}}, {data: frame, records: batchRecords, offsets: offsets}}
+			if err := db.commitCohort(reqs); err == nil || db.failed == nil {
+				t.Fatalf("cohort err=%v, failed=%v", err, db.failed)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			db, err = Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			for _, check := range []struct {
+				key  string
+				want bool
+			}{{"single", n >= len(singleData)}, {"a", n == len(singleData)+len(frame)}, {"b", n == len(singleData)+len(frame)}} {
+				_, ok, err := db.Get([]byte(check.key))
+				if err != nil || ok != check.want {
+					t.Fatalf("%s present=%v err=%v want=%v", check.key, ok, err, check.want)
+				}
+			}
+		})
+	}
+}
+
+func TestSingleOperationBatchesSurviveReopen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "db")
+	db, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := NewWriteBatch()
+	b.Set([]byte("key"), []byte("first"))
+	if err := db.Write(b); err != nil {
+		t.Fatal(err)
+	}
+	b.Reset()
+	b.Set([]byte("key"), []byte("second"))
+	if err := db.Write(b); err != nil {
+		t.Fatal(err)
+	}
+	b.Reset()
+	b.Delete([]byte("absent"))
+	if err := db.Write(b); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	value, ok, err := db.Get([]byte("key"))
+	if err != nil || !ok || string(value) != "second" {
+		t.Fatalf("key: %q %v %v", value, ok, err)
+	}
+	b.Reset()
+	b.Delete([]byte("key"))
+	if err := db.Write(b); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, ok, err := db.Get([]byte("key")); err != nil || ok {
+		t.Fatalf("deleted key: %v %v", ok, err)
+	}
+}

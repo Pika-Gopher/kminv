@@ -635,6 +635,7 @@ func BenchmarkConcurrentDurableSet(b *testing.B) {
 			db.syncLog = func() error { syncCount.Add(1); return syncLog() }
 			value := make([]byte, 256)
 			var wg sync.WaitGroup
+			samples := make([][]int64, workers)
 			start := make(chan struct{})
 			errs := make(chan error, workers)
 			b.ReportAllocs()
@@ -649,12 +650,17 @@ func BenchmarkConcurrentDurableSet(b *testing.B) {
 					defer wg.Done()
 					<-start
 					key := []byte(fmt.Sprintf("writer-%d", id))
+					local := make([]int64, 0, n)
 					for j := 0; j < n; j++ {
-						if err := db.Set(key, value); err != nil {
+						started := time.Now()
+						err := db.Set(key, value)
+						local = append(local, time.Since(started).Nanoseconds())
+						if err != nil {
 							errs <- err
 							return
 						}
 					}
+					samples[id] = local
 				}(i, n)
 			}
 			close(start)
@@ -666,6 +672,17 @@ func BenchmarkConcurrentDurableSet(b *testing.B) {
 			}
 			if b.N > 0 {
 				b.ReportMetric(float64(syncCount.Load())/float64(b.N), "syncs/op")
+				var all []int64
+				for _, values := range samples {
+					all = append(all, values...)
+				}
+				if len(all) > 0 {
+					slices.Sort(all)
+					for _, percentile := range []int{50, 95, 99} {
+						index := (len(all) - 1) * percentile / 100
+						b.ReportMetric(float64(all[index])/1000, fmt.Sprintf("p%d-us", percentile))
+					}
+				}
 			}
 		})
 	}
