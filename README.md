@@ -134,8 +134,9 @@ V2.2 is planned to add atomic multi-key `WriteBatch` operations and group
 commit, so concurrent writes can share a sync while remaining separate atomic
 units. It is also planned to introduce log format version 2 and a safe upgrade
 path for existing version 1 databases; older releases would reject upgraded
-logs. These features are not implemented. Exact framing, upgrade steps, and
-resource limits remain under design; see [v2.2-spec.md](./v2.2-spec.md).
+logs. These features are under development and not released. Further crash,
+cross-platform runtime, and performance validation is needed; see
+[v2.2-spec.md](./v2.2-spec.md).
 
 ## Behavior and limitations
 

@@ -664,7 +664,7 @@ V2.1.0 also includes opt-in GB-scale tests in `scale_test.go`, `cache_compare_li
 
 ### V2.2.0 - Atomic Batches and Group Commit (Planned)
 
-The planned design adds crash-atomic multi-key batches and shares syncs among concurrent requests. It introduces checked version 2 log framing and a safe upgrade for version 1 logs; old binaries reject upgraded logs. Exact framing, cross-platform migration, resource limits, and queue/lifecycle coordination remain open. It retains the embedded, single-instance point-operation model; see [v2.2-spec.md](./v2.2-spec.md). None of these features is implemented yet.
+The planned design adds crash-atomic multi-key batches and shares syncs among concurrent requests. It introduces checked version 2 log framing and a safe upgrade for version 1 logs; old binaries reject upgraded logs. The implementation has initial framing, migration, resource limits, and queue/lifecycle coordination; crash and cross-platform runtime validation remain in progress. It retains the embedded, single-instance point-operation model; see [v2.2-spec.md](./v2.2-spec.md). These features are under development and are not yet released.
 
 ## 17. Repository Structure
 

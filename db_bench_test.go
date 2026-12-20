@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -615,4 +617,56 @@ func benchmarkKeys(count int) [][]byte {
 		keys[i] = []byte(fmt.Sprintf("key-%0*d", benchmarkKeySize-len("key-"), i))
 	}
 	return keys
+}
+
+// BenchmarkConcurrentDurableSet measures concurrent synchronous writes. Each
+// worker uses a separate key and every successful Set retains its durability
+// guarantee. The sync count makes commit coalescing visible.
+func BenchmarkConcurrentDurableSet(b *testing.B) {
+	for _, workers := range []int{1, 2, 4, 8, 16} {
+		b.Run(fmt.Sprintf("writers=%d", workers), func(b *testing.B) {
+			db, err := Open(filepath.Join(b.TempDir(), "data.log"))
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer db.Close()
+			var syncCount atomic.Int64
+			syncLog := db.syncLog
+			db.syncLog = func() error { syncCount.Add(1); return syncLog() }
+			value := make([]byte, 256)
+			var wg sync.WaitGroup
+			start := make(chan struct{})
+			errs := make(chan error, workers)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < workers; i++ {
+				n := b.N / workers
+				if i < b.N%workers {
+					n++
+				}
+				wg.Add(1)
+				go func(id, n int) {
+					defer wg.Done()
+					<-start
+					key := []byte(fmt.Sprintf("writer-%d", id))
+					for j := 0; j < n; j++ {
+						if err := db.Set(key, value); err != nil {
+							errs <- err
+							return
+						}
+					}
+				}(i, n)
+			}
+			close(start)
+			wg.Wait()
+			b.StopTimer()
+			close(errs)
+			for err := range errs {
+				b.Error(err)
+			}
+			if b.N > 0 {
+				b.ReportMetric(float64(syncCount.Load())/float64(b.N), "syncs/op")
+			}
+		})
+	}
 }

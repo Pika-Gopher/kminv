@@ -3,6 +3,7 @@ package kminv
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"hash/crc32"
 	"testing"
 )
@@ -319,4 +320,36 @@ func encodedRecordForDecodeTest(t *testing.T, record Record) []byte {
 
 func refreshRecordChecksum(data []byte) {
 	binary.BigEndian.PutUint32(data[4:8], crc32.ChecksumIEEE(data[8:]))
+}
+
+func TestBatchFrameRoundTripAndTruncatedPrefixes(t *testing.T) {
+	original := []Record{{Op: OpSet, Key: []byte("a"), Value: []byte("one")}, {Op: OpDelete, Key: []byte("b")}}
+	frame, offsets, err := encodeBatchFrame(original)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, decodedOffsets, err := decodeBatchFrame(frame)
+	if err != nil || len(got) != 2 || string(got[0].Value) != "one" || got[1].Op != OpDelete || offsets[0] != decodedOffsets[0] || offsets[1] != decodedOffsets[1] {
+		t.Fatalf("unexpected frame decode: %v, %v", got, err)
+	}
+	for i := 0; i < len(frame); i++ {
+		_, _, err := decodeBatchFrame(frame[:i])
+		if !errors.Is(err, errIncompleteBatchFrame) {
+			t.Fatalf("prefix %d: %v", i, err)
+		}
+	}
+}
+
+func TestBatchFrameCorruptionRejected(t *testing.T) {
+	frame, _, err := encodeBatchFrame([]Record{{Op: OpSet, Key: []byte("k"), Value: []byte("v")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, pos := range []int{0, 5, 12, batchFrameHeaderSize + 8, len(frame) - 1} {
+		corrupt := append([]byte(nil), frame...)
+		corrupt[pos] ^= 1
+		if _, _, err := decodeBatchFrame(corrupt); err == nil || errors.Is(err, errIncompleteBatchFrame) {
+			t.Fatalf("corruption at %d: %v", pos, err)
+		}
+	}
 }

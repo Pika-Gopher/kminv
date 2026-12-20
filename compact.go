@@ -201,6 +201,62 @@ func (db *DB) compactContext(ctx context.Context, maxBytesPerSecond int64) error
 			cleanupTemp()
 			return fmt.Errorf("compact read delta length: %w", err)
 		}
+		if string(prefix[:]) == batchFrameMagic {
+			if db.fileSize-offset < batchFrameHeaderSize {
+				cleanupTemp()
+				return fmt.Errorf("compact truncated batch header at %d", offset)
+			}
+			header := make([]byte, batchFrameHeaderSize)
+			if _, err := source.file.ReadAt(header, offset); err != nil {
+				cleanupTemp()
+				return fmt.Errorf("compact read batch header: %w", err)
+			}
+			_, _, err := decodeBatchFrame(header)
+			if !errors.Is(err, errIncompleteBatchFrame) {
+				cleanupTemp()
+				return fmt.Errorf("compact invalid batch header at %d: %w", offset, err)
+			}
+			frameSize := int64(binary.BigEndian.Uint32(header[4:8]))
+			if frameSize > db.fileSize-offset {
+				cleanupTemp()
+				return fmt.Errorf("compact truncated batch at %d", offset)
+			}
+			frame := make([]byte, int(frameSize))
+			if _, err := source.file.ReadAt(frame, offset); err != nil {
+				cleanupTemp()
+				return fmt.Errorf("compact read batch: %w", err)
+			}
+			records, offsets, err := decodeBatchFrame(frame)
+			if err != nil {
+				cleanupTemp()
+				return fmt.Errorf("compact decode batch: %w", err)
+			}
+			for i, record := range records {
+				key := string(record.Key)
+				if old, ok := newIndex[key]; ok {
+					_, size := unpackIndexEntry(old)
+					newLiveBytes -= int64(size)
+					delete(newIndex, key)
+				}
+				if record.Op == OpSet {
+					size := uint32(17 + len(record.Key) + len(record.Value))
+					entry, err := packIndexEntry(writeOffset+int64(offsets[i]), size)
+					if err != nil {
+						cleanupTemp()
+						return fmt.Errorf("compact pack batch entry: %w", err)
+					}
+					newIndex[key] = entry
+					newLiveBytes += int64(size)
+				}
+			}
+			if _, err := bw.Write(frame); err != nil {
+				cleanupTemp()
+				return fmt.Errorf("compact write batch: %w", err)
+			}
+			writeOffset += frameSize
+			offset += frameSize
+			continue
+		}
 		length := binary.BigEndian.Uint32(prefix[:])
 		if length < 13 || length > maxRecordLength || int64(length)+4 > db.fileSize-offset {
 			cleanupTemp()

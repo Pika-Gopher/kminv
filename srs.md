@@ -1,6 +1,6 @@
 # kminv — Software Requirements Specification (V2.0.0 – V2.2.0)
 
-**Applies to:** `v2.0.0` (Released), `v2.1.0` (Released), `v2.2.0` (Planned)
+**Applies to:** `v2.0.0` (Released), `v2.1.0` (Released), `v2.2.0` (In Development)
 
 **Baseline:** `v1.1.0`
 
@@ -189,7 +189,7 @@ func WithAutoCompact(cfg AutoCompactConfig) Option
 
   * Heat-packed vs. random-order layout on Zipfian workloads (including cache-constrained / cold-cache measurements).
 
-# Part 3: V2.2.0 - Atomic Batches & Group Commit (Planned)
+# Part 3: V2.2.0 - Atomic Batches & Group Commit (In Development)
 
 The detailed design reference is [v2.2-spec.md](./v2.2-spec.md). V2.2 remains an embedded, single-instance, hash-indexed point-operation engine. Range/prefix scans, full transactions, snapshot reads, and network replication are out of scope.
 
