@@ -1,10 +1,10 @@
-# kminv — Software Requirements Specification (V2.0.0 – V3.0.0)
+# kminv — Software Requirements Specification (V2.0.0 – V2.2.0)
 
-**Applies to:** `v2.0.0` (Released), `v2.1.0` (Next), `v2.2.0` (Planned), `v3.0.0` (Exploratory)
+**Applies to:** `v2.0.0` (Released), `v2.1.0` (Released), `v2.2.0` (Planned)
 
 **Baseline:** `v1.1.0`
 
-**Architecture Model:** Spec-driven, benchmark-gated embedded key-value storage engine (single root Go package `kminv` through V2.x; networked replication layer added in V3.0.0).
+**Architecture Model:** Spec-driven, benchmark-gated embedded key-value storage engine (single root Go package `kminv`).
 
 # Part 1: V2.0.0 — Core Compaction, Fast Recovery & Verifiable Durability (Released)
 
@@ -92,7 +92,7 @@ func (db *DB) Compact() error
 
 * **Benchmarks:** `b.Loop()` workload suite with `-count=6` baselines recorded on Windows and Linux (WSL2).
 
-# Part 2: V2.1.0 — Heat-Packed Online Compaction & Concurrent Reads (Next)
+# Part 2: V2.1.0 — Heat-Packed Online Compaction & Concurrent Reads (Released)
 
 ## 2.1 Concurrent Read Path (`sync.RWMutex`)
 
@@ -171,6 +171,8 @@ func WithAutoCompact(cfg AutoCompactConfig) Option
 
 * Manual-only compaction remains the default when `Open(path)` is called without options (zero background goroutines).
 
+* The CLI accepts `-auto-compact` and startup flags for minimum size, soft/hard bloat, idle window, check interval, and snapshot copy rate. Flags precede the database path; background errors go to stderr. CLI settings are process-local. `COMPACT` remains manual with its fixed 50 MiB/s snapshot copy target.
+
 * Track `lastMutationUnixNano` via `atomic.Int64`.
 
 * `Close()` cancels the scheduler's `context.Context` and waits on a `sync.WaitGroup` before closing the log and releasing `<log path>.lock`.
@@ -187,93 +189,29 @@ func WithAutoCompact(cfg AutoCompactConfig) Option
 
   * Heat-packed vs. random-order layout on Zipfian workloads (including cache-constrained / cold-cache measurements).
 
-# Part 3: V2.2.0 — Group Commit & `WriteBatch` (Planned)
+# Part 3: V2.2.0 - Atomic Batches & Group Commit (Planned)
 
-> **Architectural Decision:** Ordered range/prefix scans are intentionally excluded from `kminv`. Like Bitcask and Pogreb, `kminv` commits strictly to $O(1)$ hash-indexed point operations and focuses V2.2.0 on removing the per-mutation `File.Sync()` write ceiling.
+The detailed design reference is [v2.2-spec.md](./v2.2-spec.md). V2.2 remains an embedded, single-instance, hash-indexed point-operation engine. Range/prefix scans, full transactions, snapshot reads, and network replication are out of scope.
 
-## 3.1 `WriteBatch` (Atomic Multi-Key Batch Writes)
+## 3.1 Atomic `WriteBatch`
 
-### Public API
+* Provide a batch of ordered set and delete operations with all-or-nothing visibility and crash recovery. Repeated keys are resolved in insertion order. Validate the entire batch before appending.
+* Successful calls return only after the write is synced and published. Separate reads are not a snapshot. The precise public API and input/error edge cases remain under design.
+* Use explicit checked batch boundaries in log format version 2. A single `WriteAt` and `File.Sync()` do not by themselves guarantee crash atomicity. Recovery validates an entire unit before applying it and repairs only a clearly incomplete tail; complete corruption must not be silently discarded.
+* Keep the `MINIKVDB` magic. V2.2 must accept existing format 1 databases and upgrade them using a crash-safe separate-file procedure before v2.2 writes. Older binaries reject format 2. Exact migration, interruption handling, and cross-platform durability details remain to be specified and tested.
 
-```go
-type WriteBatch struct { ... }
+## 3.2 Group commit
 
-func NewWriteBatch() *WriteBatch
-func (b *WriteBatch) Set(key, value []byte)
-func (b *WriteBatch) Delete(key []byte)
-func (b *WriteBatch) Reset()
-func (db *DB) Write(batch *WriteBatch) error
-```
+* Coalesce independent concurrent `Set`, `Delete`, and `Write` requests into bounded cohorts sharing a sync. Each request remains a separate atomic unit; never split a user batch across cohorts.
+* Preserve linearizability and admission order. Publish updates only after sync succeeds; notify successful callers after publication. Do not add a deliberate delay for a lone writer.
+* Bound batch and queued work; writers wait when the queue is full and must wake on shutdown or failure. Numeric limits, configuration, and lifecycle coordination remain open.
+* On write or sync failure, attempt truncate to the previous end and sync the rollback. If rollback is unconfirmed, enter the failed state and report an unknown outcome. Crashes before acknowledgment can also leave outcomes unknown.
+* Adapt online compaction, recovery, accounting, and close to the new format and queue. Ensure enqueueing can proceed during a previous sync.
 
-### Requirements
+## 3.3 Verification and benchmarks
 
-* Validate all operations in the batch (key/value lengths, index bounds) before writing any bytes to disk.
-
-* Encode all records in the batch into a single contiguous buffer and perform one `WriteAt` + one `File.Sync()`.
-
-* Apply all index and `liveBytes` updates under `db.mu.Lock()` only after `File.Sync()` succeeds.
-
-* If `WriteAt` or `File.Sync()` fails, roll back the entire batch via `Truncate(previousEnd)` + rollback `Sync()`, preserving V2.0.0's failed-state and ambiguous-outcome semantics.
-
-## 3.2 Concurrent Group Commit
-
-### Requirements
-
-* Coalesce concurrent `Set()`, `Delete()`, and `Write()` callers arriving while a prior `File.Sync()` is in flight into a single leader-managed commit cohort:
-
-  * A single **leader** goroutine drains waiting mutation requests (up to a configurable `MaxBatchOps` / `MaxBatchBytes` cap), concatenates their encoded records, performs one `WriteAt` + one `File.Sync()`, updates the in-memory index, and notifies all cohort waiters.
-
-  * Preserve strict **linearizability** and **FIFO ordering** within each cohort (e.g., if `Set(k, v1)` and `Set(k, v2)` land in the same cohort, the final index state reflects `v2`).
-
-* **Failure & Rollback Semantics:**
-
-  * If `WriteAt` or `File.Sync()` fails for a cohort, attempt a single rollback `Truncate(previousEnd)` + `Sync()`.
-
-  * Return the error to every waiter in the cohort; if rollback cannot be confirmed, transition `db.failed` before waking waiters.
-
-* **No Regression on Single-Writer Latency:** When only 1 goroutine is writing, execute directly with zero artificial sleep/linger delay by default.
-
-## 3.3 V2.2.0 Verification & Benchmarks
-
-* Fault-injection tests covering mid-cohort partial writes, sync failures, rollback failures, and ambiguous outcomes across multiple waiting goroutines.
-
-* Multi-goroutine write-throughput benchmarks (`1, 2, 4, 8, 16` concurrent writers) comparing V2.1.0 serialized `fsync` vs. V2.2.0 Group Commit (`ops/sec`, `p50/p95/p99` latency, and `fsync` coalescing ratio).
-
-# Part 4: V3.0.0 — Primary-Replica (Master-Slave) Replication (Exploratory)
-
-> **Scope Boundary:** The V2.x embedded storage engine (`package kminv` at repo root) remains dependency-free and self-contained. V3.0.0 moves up a layer into `repl/` and `cmd/kminvd/`, exposing a networked Primary-Replica topology without adding automatic failover or Raft consensus complexity.
-
-## 4.1 Topology & Operational Model
-
-* **Primary:** Accepts all `Set`, `Delete`, and `Write` mutations, commits locally to `kminv`, and streams committed mutations over TCP to connected Replicas.
-
-* **Replica:** Connects to the Primary, applies incoming mutations to its own local `kminv` instance, and serves local `Get()` reads at full embedded speed.
-
-* **Replication Mode:** Async replication by default (Primary acknowledges clients after local `File.Sync()`). Optional semi-sync mode (wait for 1 Replica ACK per V2.2.0 Group Commit cohort) may be evaluated post-MVP.
-
-* **Promotion:** Explicit manual promotion (`REPLICAOF NO ONE`) only; automatic leader election is a non-goal.
-
-## 4.2 Compaction-Safe Replication Protocol (Design Candidates)
-
-Because V2.1.0 online compaction rewrites physical byte offsets, V3.0.0 will evaluate and select one of two cursor strategies:
-
-1. **Epoch + Raw Byte Shipping:** Track a `compactionEpoch` in the log header. While `replica.epoch == primary.epoch`, ship raw log bytes from `[replica.offset, primary.end)`. If epochs diverge, stream the compacted file as a full snapshot and resume tailing.
-
-2. **Monotonic LSN + Logical Record Streaming:** Assign every committed mutation a monotonic 64-bit Log Sequence Number (`LSN`) and stream logical `(LSN, Op, Key, Value)` frames backed by a bounded in-memory ring buffer on the Primary. This decouples physical file layouts so each Replica can run V2.1.0 compaction independently and pack *its own* hot keys via its own Count-Min Sketch.
-
-## 4.3 Repository Layout Evolution (V3.0.0 Only)
-
-Keep V2.1.0 and V2.2.0 flat at the repository root (with `*_test.go` alongside their source files). Introduce subpackages only when V3.0.0 begins:
-
-```text
-kminv/
-├── db.go, log.go, record.go, compact.go, sketch.go, batch.go  # V2.x embedded core (package kminv)
-├── *_test.go                                                  # White-box unit, fault & bench suites
-├── repl/                                                      # V3.0: TCP framing, LSN/epoch stream, primary/replica
-└── cmd/
-    ├── kminv/                                                 # Embedded interactive CLI
-    └── kminvd/                                                # V3.0: Primary/Replica server binary
-```
+* Test complete and incomplete batches, corruption, partial writes, sync/rollback failures, compatibility and interrupted upgrades, concurrent ordering, compaction, close, queue bounds, and recovery after crashes.
+* Compare v2.1 and v2.2 on identical single-writer and concurrent workloads, including throughput, p50/p95/p99 latency, read latency during writes, and sync coalescing. Benchmark peer engines separately with matched workloads and durability settings.
 
 # Cross-Cutting Acceptance Criteria (All Releases)
 

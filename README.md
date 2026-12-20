@@ -2,10 +2,9 @@
 
 kminv is a small embedded, single-instance Go key-value store. It accepts
 arbitrary byte-oriented keys and values, persists mutations in an append-only
-binary log, and maintains a bit-packed in-memory hash index. V2.0.0 adds
-crash-safe synchronous log compaction, 1-syscall `Get()` lookups, buffered
-sequential startup recovery, lightweight `Stats()` diagnostics, and
-model-checked crash recovery tests.
+binary log, and maintains a bit-packed in-memory hash index. V2.1.0 supports
+concurrent reads, paced online compaction, and optional automatic compaction,
+alongside synchronous durable writes, buffered recovery, and `Stats()` diagnostics.
 
 ## Features
 
@@ -20,12 +19,13 @@ model-checked crash recovery tests.
 * Buffered sequential startup recovery that truncates only clearly incomplete
   final tails, removes orphan `.compact` files, and rejects mid-log or complete
   corruption.
-* Crash-safe synchronous log compaction (`Compact()`) with atomic cross-OS log
+* Crash-safe online log compaction (`Compact()`) with atomic cross-OS log
   replacement (`os.Rename` + directory sync on Unix; `MoveFileEx` with
   `MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH` on Windows).
 * Explicit write-failure rollback with a terminal `failed` state when rollback
   cannot be confirmed, verified by deterministic fault-injection tests and a
   seeded model-checked recovery matrix.
+* Optional automatic compaction with configurable thresholds, scheduling, and copy rate.
 * On-demand, zero-I/O storage and operation diagnostics via `Stats()` and
   `Stats.Sub()`.
 
@@ -95,6 +95,14 @@ The interactive client is available as a separate executable:
 go run ./cmd/kminv ./data.kv
 ```
 
+Automatic compaction is optional. Enable it and set its thresholds when starting the CLI (options must come before the database path):
+
+```text
+go run ./cmd/kminv -auto-compact -compact-min-bytes=67108864 -compact-soft-bloat=0.30 -compact-hard-bloat=0.70 -compact-idle=2s -compact-interval=5s -compact-bytes-per-sec=20971520 ./data.kv
+```
+
+Use `-help` to list all options. Omitted values use the API defaults: 4 MiB minimum file size, 0.30 soft bloat, 0.70 hard bloat, 500 ms idle, and 250 ms between checks. The copy rate defaults to unlimited (`0`); it only controls the snapshot copy phase. A nonzero rate is bytes per second. Background errors are reported to stderr. Manual `COMPACT` uses its own fixed 50 MiB/s snapshot copy rate. Auto-compaction settings apply to the current process and are not saved in the database.
+
 To build the CLI executable instead:
 
 ```text
@@ -120,6 +128,15 @@ counts, and unterminated quotes print an error and return to the prompt. `EXIT`,
 `QUIT`, and EOF close the database before the process exits; input and shutdown
 errors are reported.
 
+## Planned v2.2
+
+V2.2 is planned to add atomic multi-key `WriteBatch` operations and group
+commit, so concurrent writes can share a sync while remaining separate atomic
+units. It is also planned to introduce log format version 2 and a safe upgrade
+path for existing version 1 databases; older releases would reject upgraded
+logs. These features are not implemented. Exact framing, upgrade steps, and
+resource limits remain under design; see [v2.2-spec.md](./v2.2-spec.md).
+
 ## Behavior and limitations
 
 * Keys are limited to 1,024 bytes; values are limited to 1 MiB.
@@ -140,9 +157,9 @@ errors are reported.
   recovered on the next `Open()`. Treat any write error that triggers a failed
   state as outcome-unknown until reopened.
 * Overwrites and deletes leave dead bytes in the append-only log until
-  `Compact()` is called. Compaction in V2.0.0 is synchronous and manual
-  (holding the database mutex); concurrent reads and paced online/auto
-  compaction are planned for V2.1.0.
+  compaction reclaims them. Manual `Compact()` waits for completion; its online
+  pre-copy permits foreground operations, while final catch-up and replacement
+  require exclusive access. Automatic compaction is opt-in.
 * If a crash interrupts compaction, any orphan `<log path>.compact` file is
   removed automatically on the next `Open()` after acquiring the lock, leaving
   the intact authoritative log untouched.

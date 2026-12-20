@@ -1,12 +1,12 @@
 # kminv — Design Specification
 
-**Version:** 2.1.0 (in development)
+**Version:** 2.1.0
 
 **Language:** Go
 
 **Project type:** Persistent, embedded key-value database
 
-**Status:** V2.0.0 released; V2.1.0 in development. This document describes the V2.1.0 implementation; historical results are labeled by version.
+**Status:** V2.1.0 current; V2.2.0 planned. This document describes the V2.1.0 implementation; historical results are labeled by version. See [v2.2-spec.md](./v2.2-spec.md) for the proposed next version.
 
 ## 1. Project Overview
 
@@ -37,7 +37,7 @@ kminv V2.1.0 does not implement:
 * A network server or distributed replication.
 * Multiple processes accessing the same database simultaneously.
 * A B-tree or LSM-tree on-disk storage architecture.
-* Ordered iteration, range queries, or prefix scans (planned for V2.2.0).
+* Ordered iteration, range queries, or prefix scans (excluded from V2.2.0).
 * Automatic eviction or expiration of keys.
 * Encryption or cryptographic integrity protection.
 * A general-purpose query language.
@@ -271,6 +271,8 @@ HELP
 EXIT
 QUIT
 ```
+
+The CLI enables automatic compaction only when started with `-auto-compact`. Startup flags configure minimum file size, soft and hard bloat ratios, idle window, check interval, and snapshot copy rate; options precede the database path. Zero values use API defaults except that a zero copy rate means unlimited. Background errors are printed to stderr. Settings are process-local. `COMPACT` uses the manual 50 MiB/s snapshot copy target. Run `kminv -help` for flag names.
 
 Commands are case-insensitive. Arguments are separated by whitespace, and double quotes preserve spaces or represent empty arguments. Values are displayed as terminal text rather than a lossless binary representation. Invalid commands, argument counts, and unterminated quotes are reported while the session continues. `EXIT`, `QUIT`, EOF, and input errors close the database exactly once; close errors are returned to the CLI process.
 
@@ -654,11 +656,15 @@ V2.1.0 also includes opt-in GB-scale tests in `scale_test.go`, `cache_compare_li
 * Added `DB.Stats()`, `Stats.Sub()`, and CLI `COMPACT` / `STATS` commands.
 * Migrated `db_bench_test.go` to `b.Loop()` with workload-driven compaction, bloat-sweep, and mixed Zipfian benchmarks across Windows and Linux (WSL2).
 
-### V2.1.0 — Online Compaction and Concurrent Reads (In Development)
+### V2.1.0 — Online Compaction and Concurrent Reads
 
 * Added parallel reads, atomic read metrics, and bounded read-heat tracking.
 * Added heat-sorted paced pre-copy, delta replay, and opt-in automatic compaction.
 * Added concurrency, fault, process-termination, and large-scale comparison tests. WSL race tests and the native Windows database test suite have passed; macOS test binaries have been cross-compiled but not run on macOS.
+
+### V2.2.0 - Atomic Batches and Group Commit (Planned)
+
+The planned design adds crash-atomic multi-key batches and shares syncs among concurrent requests. It introduces checked version 2 log framing and a safe upgrade for version 1 logs; old binaries reject upgraded logs. Exact framing, cross-platform migration, resource limits, and queue/lifecycle coordination remain open. It retains the embedded, single-instance point-operation model; see [v2.2-spec.md](./v2.2-spec.md). None of these features is implemented yet.
 
 ## 17. Repository Structure
 
