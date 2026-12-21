@@ -3,10 +3,10 @@ module kminv-peerbench
 go 1.26.0
 
 require (
+	github.com/Pika-Gopher/kminv/v2 v2.0.0
 	github.com/cockroachdb/pebble v1.1.5
 	go.etcd.io/bbolt v1.5.1
 	go.mills.io/bitcask/v2 v2.2.0
-	kminv v0.0.0
 )
 
 require (
@@ -44,4 +44,4 @@ require (
 	google.golang.org/protobuf v1.33.0 // indirect
 )
 
-replace kminv => ../..
+replace github.com/Pika-Gopher/kminv/v2 => ../..

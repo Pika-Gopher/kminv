@@ -8,7 +8,7 @@ import (
 	"strings"
 
 	"github.com/peterh/liner"
-	"kminv"
+	"github.com/Pika-Gopher/kminv/v2"
 )
 
 type database interface {

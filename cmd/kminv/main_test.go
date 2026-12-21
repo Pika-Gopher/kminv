@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"kminv"
+	"github.com/Pika-Gopher/kminv/v2"
 )
 
 func TestParseCLI(t *testing.T) {

@@ -15,8 +15,7 @@ transactions with snapshot reads.
 
 ## Get started
 
-The repository uses the module path `kminv` and requires Go 1.26. From the
-repository root, start the CLI with:
+The module requires Go 1.26. From the repository root, start the CLI with:
 
 ```sh
 go run ./cmd/kminv ./data.kv
@@ -44,8 +43,15 @@ during the snapshot copy.
 
 ## Use from Go
 
-The repository's module path is `kminv`; make that module available to your Go
-project before importing it.
+After a release containing the module-path change is published, install the
+package in your Go project with:
+
+```sh
+go get github.com/Pika-Gopher/kminv/v2
+```
+
+The existing v2.2.0 tag predates this change; it does not expose the `/v2`
+module path. A later patch release is needed for the command above.
 
 ```go
 package main
@@ -54,7 +60,7 @@ import (
     "fmt"
     "log"
 
-    "kminv"
+    "github.com/Pika-Gopher/kminv/v2"
 )
 
 func main() {

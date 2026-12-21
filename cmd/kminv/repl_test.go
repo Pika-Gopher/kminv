@@ -3,7 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
-	"kminv"
+	"github.com/Pika-Gopher/kminv/v2"
 	"path/filepath"
 	"strings"
 	"testing"

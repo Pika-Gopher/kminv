@@ -19,7 +19,7 @@ import (
 	"github.com/cockroachdb/pebble"
 	bolt "go.etcd.io/bbolt"
 	bitcask "go.mills.io/bitcask/v2"
-	"kminv"
+	"github.com/Pika-Gopher/kminv/v2"
 )
 
 // Each adapter returns caller-owned values and enables synchronous writes.

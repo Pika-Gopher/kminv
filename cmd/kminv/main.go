@@ -7,7 +7,7 @@ import (
 	"os"
 
 	"github.com/peterh/liner"
-	"kminv"
+	"github.com/Pika-Gopher/kminv/v2"
 )
 
 func parseCLI(args []string, output io.Writer) (string, []kminv.Option, error) {

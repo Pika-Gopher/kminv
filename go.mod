@@ -1,4 +1,4 @@
-module kminv
+module github.com/Pika-Gopher/kminv/v2
 
 go 1.26.0
 

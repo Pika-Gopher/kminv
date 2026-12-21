@@ -275,7 +275,7 @@ Reads may continue while `Close` waits for active compaction; new writes are rej
 
 ### 4.8 CLI boundary
 
-The interactive client is a separate executable under `cmd/kminv` and imports the root `kminv` package. It opens one database at startup and supports:
+The interactive client is a separate executable under `cmd/kminv` and imports `github.com/Pika-Gopher/kminv/v2`. It opens one database at startup and supports:
 
 ```
 SET <key> <value>
