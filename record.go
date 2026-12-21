@@ -20,21 +20,29 @@ type Record struct {
 	Value []byte
 }
 
-func encodeRecord(r Record) ([]byte, error) {
+func validateRecord(r Record) error {
 	switch r.Op {
 	case OpSet, OpDelete:
 	default:
-		return nil, fmt.Errorf("invalid record operation: %d", r.Op)
+		return fmt.Errorf("invalid record operation: %d", r.Op)
 	}
 
 	if len(r.Key) > int(maxKeyLength) {
-		return nil, fmt.Errorf("key is too large: %d bytes", len(r.Key))
+		return fmt.Errorf("key is too large: %d bytes", len(r.Key))
 	}
 	if len(r.Value) > 1<<20 {
-		return nil, fmt.Errorf("value is too large: %d bytes", len(r.Value))
+		return fmt.Errorf("value is too large: %d bytes", len(r.Value))
 	}
 	if r.Op == OpDelete && len(r.Value) != 0 {
-		return nil, fmt.Errorf("delete record must have an empty value")
+		return fmt.Errorf("delete record must have an empty value")
+	}
+
+	return nil
+}
+
+func encodeRecord(r Record) ([]byte, error) {
+	if err := validateRecord(r); err != nil {
+		return nil, err
 	}
 
 	// The 17-byte header includes the length prefix and checksum.
@@ -117,6 +125,24 @@ const (
 )
 
 var errIncompleteBatchFrame = errors.New("incomplete batch frame")
+
+// batchFrameSize validates the batch without building its encoded buffer.
+func batchFrameSize(records []Record) (int, error) {
+	if len(records) == 0 || len(records) > maxBatchFrameOps {
+		return 0, fmt.Errorf("invalid batch operation count %d", len(records))
+	}
+	size := batchFrameHeaderSize + batchFrameFooterSize
+	for _, record := range records {
+		if err := validateRecord(record); err != nil {
+			return 0, err
+		}
+		size += 17 + len(record.Key) + len(record.Value)
+		if size > maxBatchFrameBytes {
+			return 0, fmt.Errorf("batch frame exceeds %d bytes", maxBatchFrameBytes)
+		}
+	}
+	return size, nil
+}
 
 func encodeBatchFrame(records []Record) ([]byte, []int, error) {
 	if len(records) == 0 || len(records) > maxBatchFrameOps {

@@ -41,8 +41,16 @@ func (db *DB) Write(batch *WriteBatch) error {
 	if len(batch.operations) == 0 {
 		return db.submitEmpty()
 	}
+	size, err := batchFrameSize(batch.operations)
+	if err != nil {
+		return fmt.Errorf("encode batch: %w", err)
+	}
+	if err := db.reserveCommit(size, len(batch.operations)); err != nil {
+		return err
+	}
 	frame, offsets, err := encodeBatchFrame(batch.operations)
 	if err != nil {
+		db.releaseCommit(size, len(batch.operations))
 		return fmt.Errorf("encode batch: %w", err)
 	}
 	records := append([]Record(nil), batch.operations...)
@@ -76,25 +84,58 @@ func (db *DB) submitEmpty() error {
 }
 
 func (db *DB) submitSingle(record Record) error {
+	if err := validateRecord(record); err != nil {
+		return fmt.Errorf("encode mutation: %w", err)
+	}
+	size := 17 + len(record.Key) + len(record.Value)
+	if err := db.reserveCommit(size, 1); err != nil {
+		return err
+	}
+	record.Key = append([]byte(nil), record.Key...)
+	record.Value = append([]byte(nil), record.Value...)
 	data, err := encodeRecord(record)
 	if err != nil {
+		db.releaseCommit(size, 1)
 		return fmt.Errorf("encode mutation: %w", err)
 	}
 	return db.submitCommit(&commitRequest{data: data, records: []Record{record}, offsets: []int{0}, singleDelete: record.Op == OpDelete, result: make(chan error, 1)})
 }
 
-func (db *DB) submitCommit(req *commitRequest) error {
+// Reserve encoded bytes and operations before allocating queue-owned buffers.
+// Active cohorts are separate from the bounded queue and reservations.
+func (db *DB) reserveCommit(bytes, ops int) error {
 	db.commitMu.Lock()
-	for !db.commitClosing && (db.commitBytes+len(req.data) > maxQueuedCommitBytes || db.commitOps+len(req.records) > maxQueuedCommitOps) {
+	defer db.commitMu.Unlock()
+	for !db.commitClosing && (db.commitBytes+bytes > maxQueuedCommitBytes || db.commitOps+ops > maxQueuedCommitOps) {
 		db.commitCond.Wait()
 	}
 	if db.commitClosing {
+		return fmt.Errorf("database is closed")
+	}
+	db.commitBytes += bytes
+	db.commitOps += ops
+	return nil
+}
+
+func (db *DB) releaseCommit(bytes, ops int) {
+	db.commitMu.Lock()
+	db.commitBytes -= bytes
+	db.commitOps -= ops
+	db.commitCond.Broadcast()
+	db.commitMu.Unlock()
+}
+
+// submitCommit takes ownership of an existing matching capacity reservation.
+func (db *DB) submitCommit(req *commitRequest) error {
+	db.commitMu.Lock()
+	if db.commitClosing {
+		db.commitBytes -= len(req.data)
+		db.commitOps -= len(req.records)
+		db.commitCond.Broadcast()
 		db.commitMu.Unlock()
 		return fmt.Errorf("database is closed")
 	}
 	db.commitQueue = append(db.commitQueue, req)
-	db.commitBytes += len(req.data)
-	db.commitOps += len(req.records)
 	if !db.commitActive {
 		db.commitActive = true
 		db.commitDone = make(chan struct{})

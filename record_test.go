@@ -353,3 +353,25 @@ func TestBatchFrameCorruptionRejected(t *testing.T) {
 		}
 	}
 }
+
+func TestBatchFrameSizeMatchesEncodedLength(t *testing.T) {
+	for _, records := range [][]Record{
+		{{Op: OpSet, Key: []byte("a"), Value: []byte("value")}},
+		{{Op: OpSet, Key: []byte("a"), Value: []byte("value")}, {Op: OpDelete, Key: []byte("a")}},
+	} {
+		size, err := batchFrameSize(records)
+		if err != nil {
+			t.Fatal(err)
+		}
+		frame, _, err := encodeBatchFrame(records)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if size != len(frame) {
+			t.Fatalf("reserved=%d encoded=%d", size, len(frame))
+		}
+	}
+	if _, err := batchFrameSize([]Record{{Op: OpSet, Key: make([]byte, int(maxKeyLength)+1)}}); err == nil {
+		t.Fatal("expected invalid key error")
+	}
+}

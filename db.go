@@ -251,13 +251,13 @@ func (db *DB) Get(key []byte) ([]byte, bool, error) {
 }
 
 func (db *DB) Set(key, value []byte) error {
-	record := Record{Op: OpSet, Key: append([]byte(nil), key...), Value: append([]byte(nil), value...)}
+	record := Record{Op: OpSet, Key: key, Value: value}
 	return db.submitSingle(record)
 }
 
 // Delete is idempotent: deleting an absent key succeeds without appending.
 func (db *DB) Delete(key []byte) error {
-	return db.submitSingle(Record{Op: OpDelete, Key: append([]byte(nil), key...)})
+	return db.submitSingle(Record{Op: OpDelete, Key: key})
 }
 
 func (db *DB) deadBytes() int64 {

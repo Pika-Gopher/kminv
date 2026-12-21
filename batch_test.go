@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"sync"
@@ -672,9 +673,9 @@ func TestQueueBackpressureWakesOnClose(t *testing.T) {
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		db.commitMu.Lock()
-		n := db.commitOps
+		n, queued := db.commitOps, len(db.commitQueue)
 		db.commitMu.Unlock()
-		if n == maxQueuedCommitOps {
+		if n == maxQueuedCommitOps && queued == 1 {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -988,5 +989,144 @@ func TestConcurrentBatchesDuringOnlineCompaction(t *testing.T) {
 	}
 	if stats := db.Stats(); stats.DeadBytes != 0 || stats.LiveKeys != writers {
 		t.Fatalf("post-compaction stats: %+v", stats)
+	}
+}
+
+func TestReservedCapacityReleasedWhenClosePrecedesAdmission(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := Record{Op: OpSet, Key: []byte("k"), Value: []byte("v")}
+	data, err := encodeRecord(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.reserveCommit(len(data), 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	req := &commitRequest{data: data, records: []Record{record}, offsets: []int{0}, result: make(chan error, 1)}
+	if err := db.submitCommit(req); err == nil {
+		t.Fatal("expected closed error")
+	}
+	db.commitMu.Lock()
+	bytes, ops, queued := db.commitBytes, db.commitOps, len(db.commitQueue)
+	db.commitMu.Unlock()
+	if bytes != 0 || ops != 0 || queued != 0 {
+		t.Fatalf("reservation leaked: bytes=%d ops=%d queued=%d", bytes, ops, queued)
+	}
+}
+
+func TestQueueCapacityBlocksBeforeAdmissionAndWakesOnClose(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.reserveCommit(maxQueuedCommitBytes, 1); err != nil {
+		t.Fatal(err)
+	}
+	blocked := make(chan error, 1)
+	go func() { blocked <- db.Set([]byte("blocked"), make([]byte, 1<<20)) }()
+	select {
+	case err := <-blocked:
+		t.Fatalf("writer returned before capacity released: %v", err)
+	case <-time.After(25 * time.Millisecond):
+	}
+	db.commitMu.Lock()
+	queued := len(db.commitQueue)
+	db.commitMu.Unlock()
+	if queued != 0 {
+		t.Fatalf("blocked request entered queue: %d", queued)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-blocked:
+		if err == nil {
+			t.Fatal("expected closed error")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("blocked writer did not wake")
+	}
+	db.releaseCommit(maxQueuedCommitBytes, 1)
+}
+
+// Compare mixed single writes and ordered batches against an in-memory model,
+// including compaction and reopen at deterministic points.
+func TestMixedBatchRecoveryAgainstModel(t *testing.T) {
+	for _, seed := range []uint64{7, 42, 2026} {
+		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "db")
+			db, err := Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = db.Close() }()
+			rng := rand.New(rand.NewPCG(seed, seed^0x5a5a))
+			expected := make(map[string]string)
+			const keys = 8
+			for step := 0; step < 120; step++ {
+				if rng.IntN(3) == 0 {
+					key := fmt.Sprintf("k%d", rng.IntN(keys))
+					if rng.IntN(3) == 0 {
+						if err := db.Delete([]byte(key)); err != nil {
+							t.Fatal(err)
+						}
+						delete(expected, key)
+					} else {
+						value := fmt.Sprintf("%d-%d", seed, step)
+						if err := db.Set([]byte(key), []byte(value)); err != nil {
+							t.Fatal(err)
+						}
+						expected[key] = value
+					}
+				} else {
+					batch := NewWriteBatch()
+					next := make(map[string]string, len(expected))
+					for k, v := range expected {
+						next[k] = v
+					}
+					for i, n := 0, 1+rng.IntN(6); i < n; i++ {
+						key := fmt.Sprintf("k%d", rng.IntN(keys))
+						if rng.IntN(3) == 0 {
+							batch.Delete([]byte(key))
+							delete(next, key)
+						} else {
+							value := fmt.Sprintf("%d-%d-%d", seed, step, i)
+							batch.Set([]byte(key), []byte(value))
+							next[key] = value
+						}
+					}
+					if err := db.Write(batch); err != nil {
+						t.Fatal(err)
+					}
+					expected = next
+				}
+				if step%23 == 0 {
+					if err := db.Compact(); err != nil {
+						t.Fatal(err)
+					}
+					if err := db.Close(); err != nil {
+						t.Fatal(err)
+					}
+					db, err = Open(path)
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				for i := 0; i < keys; i++ {
+					key := fmt.Sprintf("k%d", i)
+					want, wantOK := expected[key]
+					got, ok, err := db.Get([]byte(key))
+					if err != nil || ok != wantOK || ok && string(got) != want {
+						t.Fatalf("step=%d key=%s got=%q present=%v err=%v want=%q present=%v", step, key, got, ok, err, want, wantOK)
+					}
+				}
+			}
+		})
 	}
 }
