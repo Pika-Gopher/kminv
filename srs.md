@@ -1,10 +1,22 @@
-# kminv — Software Requirements Specification (V2.0.0 – V2.2.0)
+<div align="center">
+
+# kminv · Software Requirements
+
+**Requirements and verification across v2.0, v2.1, and v2.2.**
+
+[v2.0](#v2-0) · [v2.1](#v2-1) · [v2.2](#v2-2) · [Acceptance criteria](#acceptance-criteria) · [Design](./design.md)
+
+</div>
+
+---
 
 **Applies to:** `v2.0.0` (Released), `v2.1.0` (Released), `v2.2.0` (Release Candidate)
 
 **Baseline:** `v1.1.0`
 
 **Architecture Model:** Spec-driven, benchmark-gated embedded key-value storage engine (single root Go package `kminv`).
+
+<a id="v2-0"></a>
 
 # Part 1: V2.0.0 — Core Compaction, Fast Recovery & Verifiable Durability (Released)
 
@@ -91,6 +103,8 @@ func (db *DB) Compact() error
 * **Diagnostics:** Zero-I/O `DB.Stats()` and `Stats.Sub(prev)` plus CLI `COMPACT` and `STATS` commands.
 
 * **Benchmarks:** `b.Loop()` workload suite with `-count=6` baselines recorded on Windows and Linux (WSL2).
+
+<a id="v2-1"></a>
 
 # Part 2: V2.1.0 — Heat-Packed Online Compaction & Concurrent Reads (Released)
 
@@ -189,6 +203,8 @@ func WithAutoCompact(cfg AutoCompactConfig) Option
 
   * Heat-packed vs. random-order layout on Zipfian workloads (including cache-constrained / cold-cache measurements).
 
+<a id="v2-2"></a>
+
 # Part 3: V2.2.0 - Atomic Batches & Group Commit
 
 The implementation details and tradeoffs are in [design.md](./design.md). V2.2 remains an embedded, single-instance, hash-indexed point-operation engine. Range/prefix scans, full transactions, snapshot reads, and network replication are out of scope.
@@ -213,6 +229,8 @@ The implementation details and tradeoffs are in [design.md](./design.md). V2.2 r
 
 * Test complete and incomplete batches, corruption, partial writes, sync/rollback failures, compatibility and interrupted upgrades, concurrent ordering, compaction, close, queue bounds, and recovery after crashes.
 * Compare v2.1 and v2.2 on identical single-writer and concurrent workloads, including throughput, p50/p95/p99 latency, read latency during writes, and sync coalescing. Benchmark peer engines separately with matched workloads and durability settings.
+
+<a id="acceptance-criteria"></a>
 
 # Cross-Cutting Acceptance Criteria (All Releases)
 

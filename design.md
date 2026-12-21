@@ -1,10 +1,16 @@
-# kminv — Design Specification
+<div align="center">
 
-**Version:** 2.2.0
+# kminv · Design Specification
 
-**Language:** Go
+**An embedded key-value engine, from the on-disk format to its design decisions.**
 
-**Project type:** Persistent, embedded key-value database
+[Overview](#1-project-overview) · [Log format](#5-on-disk-log-format) · [Recovery](#9-startup-and-recovery) · [Durability](#11-write-durability-and-failure-handling) · [Benchmarks](#15-testing-strategy) · [Design history](#16-implementation-summary)
+
+</div>
+
+---
+
+**Version:** 2.2.0 · **Language:** Go · **Project type:** Persistent, embedded key-value database
 
 **Status:** V2.2.0 release candidate. Historical results are labeled by version.
 
