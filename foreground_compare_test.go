@@ -1,6 +1,7 @@
 package kminv
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -18,8 +19,9 @@ type diagnosticEvent struct {
 }
 type diagnosticFS struct {
 	storageFS
-	mu     sync.Mutex
-	events []diagnosticEvent
+	mu             sync.Mutex
+	events         []diagnosticEvent
+	syncEveryBytes int64
 }
 
 func (f *diagnosticFS) record(name string, fn func() error) error {
@@ -49,10 +51,34 @@ func (f *diagnosticFS) SyncDir(dir string) error {
 
 type diagnosticFile struct {
 	storageFile
-	fs *diagnosticFS
+	fs             *diagnosticFS
+	bytesSinceSync int64
+	snapshotSynced bool
 }
 
-func (f *diagnosticFile) Sync() error { return f.fs.record("sync compact log", f.storageFile.Sync) }
+// This wrapper is test-only. Periodic syncs occur during pre-copy only; the
+// compactor's normal snapshot sync marks the end of that phase.
+func (f *diagnosticFile) WriteAt(p []byte, off int64) (int, error) {
+	n, err := f.storageFile.WriteAt(p, off)
+	if err != nil {
+		return n, err
+	}
+	if !f.snapshotSynced && f.fs.syncEveryBytes > 0 {
+		f.bytesSinceSync += int64(n)
+		if f.bytesSinceSync >= f.fs.syncEveryBytes {
+			if err := f.fs.record("periodic compact sync", f.storageFile.Sync); err != nil {
+				return n, err
+			}
+			f.bytesSinceSync = 0
+		}
+	}
+	return n, nil
+}
+
+func (f *diagnosticFile) Sync() error {
+	f.snapshotSynced = true
+	return f.fs.record("sync compact log", f.storageFile.Sync)
+}
 
 // TestForegroundCompactionLatency is opt-in: it writes and compacts 1 GiB.
 func TestForegroundCompactionLatency(t *testing.T) {
@@ -67,6 +93,14 @@ func TestForegroundCompactionLatency(t *testing.T) {
 		}
 		copyRate = parsed
 	}
+	syncEveryBytes := int64(0)
+	if raw := os.Getenv("KMINV_FOREGROUND_PERIODIC_SYNC_BYTES"); raw != "" {
+		parsed, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || parsed < 0 {
+			t.Fatal("KMINV_FOREGROUND_PERIODIC_SYNC_BYTES must be non-negative")
+		}
+		syncEveryBytes = parsed
+	}
 	db, err := Open(filepath.Join(t.TempDir(), "data.log"))
 	if err != nil {
 		t.Fatal(err)
@@ -80,8 +114,8 @@ func TestForegroundCompactionLatency(t *testing.T) {
 	}
 	t.Logf("dataset=%d bytes", db.Stats().FileSizeBytes)
 	var trace *diagnosticFS
-	if os.Getenv("KMINV_TRACE_COMPACTION") == "1" {
-		trace = &diagnosticFS{storageFS: db.fs}
+	if os.Getenv("KMINV_TRACE_COMPACTION") == "1" || syncEveryBytes > 0 {
+		trace = &diagnosticFS{storageFS: db.fs, syncEveryBytes: syncEveryBytes}
 		db.fs = trace
 		closeLog := db.closeLog
 		db.closeLog = func() error { return trace.record("close old log", closeLog) }
@@ -101,7 +135,7 @@ func TestForegroundCompactionLatency(t *testing.T) {
 		}
 		batchMode = true
 	}
-	t.Logf("foreground writers=%d batch=%t compact_bytes_per_sec=%d", writerCount, batchMode, copyRate)
+	t.Logf("foreground writers=%d batch=%t compact_bytes_per_sec=%d periodic_sync_bytes=%d", writerCount, batchMode, copyRate, syncEveryBytes)
 	measure := func(compact bool) samples {
 		var s samples
 		writes := make([][]sample, writerCount)
@@ -220,5 +254,49 @@ func TestForegroundCompactionLatency(t *testing.T) {
 		for _, event := range trace.events {
 			t.Logf("%s began %s after Compact, duration=%s", event.name, event.start.Sub(compactStart), event.end.Sub(event.start))
 		}
+	}
+}
+
+func TestDiagnosticFilePeriodicSync(t *testing.T) {
+	file, err := os.OpenFile(filepath.Join(t.TempDir(), "log"), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	trace := &diagnosticFS{syncEveryBytes: 4}
+	wrapped := &diagnosticFile{storageFile: file, fs: trace}
+	for _, write := range []struct {
+		data   string
+		offset int64
+	}{{"abc", 0}, {"de", 3}} {
+		if _, err := wrapped.WriteAt([]byte(write.data), write.offset); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(trace.events) != 1 || trace.events[0].name != "periodic compact sync" {
+		t.Fatalf("periodic events: %+v", trace.events)
+	}
+	if err := wrapped.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wrapped.WriteAt([]byte("after sync"), 5); err != nil {
+		t.Fatal(err)
+	}
+	if len(trace.events) != 2 || trace.events[1].name != "sync compact log" {
+		t.Fatalf("unexpected events after snapshot sync: %+v", trace.events)
+	}
+}
+
+func TestDiagnosticFilePeriodicSyncFailure(t *testing.T) {
+	file, err := os.OpenFile(filepath.Join(t.TempDir(), "log"), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	syncErr := errors.New("injected periodic sync failure")
+	wrapped := &diagnosticFile{storageFile: &faultFile{base: file, onSync: func() error { return syncErr }}, fs: &diagnosticFS{syncEveryBytes: 1}}
+	n, err := wrapped.WriteAt([]byte("data"), 0)
+	if n != 4 || !errors.Is(err, syncErr) {
+		t.Fatalf("write count=%d error=%v", n, err)
 	}
 }
