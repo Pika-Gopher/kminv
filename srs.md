@@ -196,6 +196,7 @@ The detailed design reference is [v2.2-spec.md](./v2.2-spec.md). V2.2 remains an
 ## 3.1 Atomic `WriteBatch`
 
 * Provide a batch of ordered set and delete operations with all-or-nothing visibility and crash recovery. Repeated keys are resolved in insertion order. Validate the entire batch before appending.
+* The CLI exposes explicit `BATCH BEGIN`, `BATCH SET`, `BATCH DELETE`, `BATCH COMMIT`, and `BATCH DISCARD` commands. Reads see committed data; plain mutations are rejected while a batch is active. Exit and EOF discard pending operations. Failed commits clear the pending batch and may have an unknown outcome.
 * Successful calls return only after the write is synced and published. Separate reads are not a snapshot. The precise public API and input/error edge cases remain under design.
 * Use explicit checked batch boundaries in log format version 2. A single `WriteAt` and `File.Sync()` do not by themselves guarantee crash atomicity. Recovery validates an entire unit before applying it and repairs only a clearly incomplete tail; complete corruption must not be silently discarded.
 * Keep the `MINIKVDB` magic. V2.2 must accept existing format 1 databases and upgrade them using a crash-safe separate-file procedure before v2.2 writes. Older binaries reject format 2. Exact migration, interruption handling, and cross-platform durability details remain to be specified and tested.

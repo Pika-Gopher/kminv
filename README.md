@@ -110,7 +110,7 @@ go build -o ./kminv-cli ./cmd/kminv
 ```
 
 It opens the database once, displays a `kminv>` prompt, and supports `SET`,
-`GET`, `DELETE`, `HAS`, `COMPACT`, `STATS`, `HELP`, `EXIT`, and `QUIT`. Values
+`GET`, `DELETE`, `HAS`, `BATCH`, `COMPACT`, `STATS`, `HELP`, `EXIT`, and `QUIT`. Values
 are displayed as text; binary values are not guaranteed to be readable losslessly
 in the terminal. Quote arguments containing spaces, for example:
 
@@ -127,6 +127,18 @@ case-insensitive/ignored as appropriate. Invalid commands, invalid argument
 counts, and unterminated quotes print an error and return to the prompt. `EXIT`,
 `QUIT`, and EOF close the database before the process exits; input and shutdown
 errors are reported.
+
+On the v2.2 development branch, the CLI can stage an atomic write batch explicitly:
+
+```text
+BATCH BEGIN
+BATCH SET alice 100
+BATCH SET bob 200
+BATCH DELETE obsolete
+BATCH COMMIT
+```
+
+`BATCH SET` and `BATCH DELETE` queue operations in order; validation happens at commit. `GET` and `HAS` read committed data and do not see queued writes. Plain `SET` and `DELETE` are rejected while a batch is active, to avoid accidental writes outside it. Use `BATCH DISCARD` to cancel; quitting or EOF also discards a pending batch. `BATCH COMMIT` clears the pending batch even on error: if rollback cannot be confirmed, the write outcome is unknown, so do not blindly retry. This is a write batch, not a transaction with snapshot reads or read-modify-write isolation.
 
 ## Planned v2.2
 

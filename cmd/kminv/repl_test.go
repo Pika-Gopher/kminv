@@ -3,13 +3,16 @@ package main
 import (
 	"errors"
 	"fmt"
+	"kminv"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
-	"kminv"
 )
 
 type fakeDatabase struct {
+	batchWrites  int
+	batchErr     error
 	closeCalls   int
 	closeErr     error
 	values       map[string]string
@@ -20,6 +23,8 @@ type fakeDatabase struct {
 	compactErr   error
 	stats        kminv.Stats
 }
+
+func (db *fakeDatabase) Write(batch *kminv.WriteBatch) error { db.batchWrites++; return db.batchErr }
 
 func (db *fakeDatabase) Compact() error {
 	db.compactCalls++
@@ -282,4 +287,96 @@ type errorReader struct {
 
 func (r errorReader) Read([]byte) (int, error) {
 	return 0, r.err
+}
+
+func TestREPLBatchCommitAndDiscard(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "data.log")
+	db, err := kminv.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := "SET key old\nBATCH BEGIN\nBATCH SET key new\nGET key\nSET accidental value\nBATCH SET added yes\nBATCH COMMIT\nGET key\nBATCH BEGIN\nBATCH DELETE added\nBATCH DISCARD\nGET added\nEXIT\n"
+	var output strings.Builder
+	if err := runREPL(db, strings.NewReader(input), &output); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"QUEUED", "old\n", "batch active", "new\n", "Batch discarded.", "yes\n"} {
+		if !strings.Contains(output.String(), want) {
+			t.Fatalf("output missing %q: %s", want, output.String())
+		}
+	}
+	reopened, err := kminv.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	for key, want := range map[string]string{"key": "new", "added": "yes"} {
+		value, ok, err := reopened.Get([]byte(key))
+		if err != nil || !ok || string(value) != want {
+			t.Fatalf("%s=%q %v %v", key, value, ok, err)
+		}
+	}
+	if _, ok, err := reopened.Get([]byte("accidental")); err != nil || ok {
+		t.Fatalf("accidental write: %v %v", ok, err)
+	}
+}
+
+func TestREPLBatchCommitFailureClearsBatch(t *testing.T) {
+	db := &fakeDatabase{batchErr: errors.New("injected failure")}
+	var output strings.Builder
+	if err := runREPL(db, strings.NewReader("BATCH BEGIN\nBATCH SET k v\nBATCH COMMIT\nBATCH COMMIT\nEXIT\n"), &output); err != nil {
+		t.Fatal(err)
+	}
+	if db.batchWrites != 1 {
+		t.Fatalf("Write calls=%d", db.batchWrites)
+	}
+	for _, want := range []string{"batch cleared", "outcome may be unknown", "no active batch"} {
+		if !strings.Contains(output.String(), want) {
+			t.Fatalf("missing %q: %s", want, output.String())
+		}
+	}
+}
+
+func TestREPLUncommittedBatchDiscardedOnExit(t *testing.T) {
+	for _, end := range []string{"EXIT\n", ""} {
+		t.Run(fmt.Sprintf("end=%q", end), func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "data.log")
+			db, err := kminv.Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var output strings.Builder
+			if err := runREPL(db, strings.NewReader("BATCH BEGIN\nBATCH SET key value\n"+end), &output); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(output.String(), "Batch discarded.") {
+				t.Fatalf("output: %s", output.String())
+			}
+			db, err = kminv.Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			if _, ok, err := db.Get([]byte("key")); err != nil || ok {
+				t.Fatalf("uncommitted key present=%v err=%v", ok, err)
+			}
+		})
+	}
+}
+
+func TestREPLBatchRejectsInvalidTransitions(t *testing.T) {
+	db := new(fakeDatabase)
+	input := "BATCH SET k v\nBATCH BEGIN\nBATCH BEGIN\nBATCH SET k\nBATCH COMMIT extra\nBATCH DISCARD\nBATCH DELETE k\nEXIT\n"
+	var output strings.Builder
+	if err := runREPL(db, strings.NewReader(input), &output); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"no active batch", "batch already active", "usage: BATCH SET", "usage: BATCH COMMIT", "Batch discarded."} {
+		if !strings.Contains(output.String(), want) {
+			t.Fatalf("missing %q: %s", want, output.String())
+		}
+	}
+	if db.batchWrites != 0 {
+		t.Fatalf("unexpected batch commits: %d", db.batchWrites)
+	}
 }
