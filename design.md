@@ -1,12 +1,12 @@
 # kminv — Design Specification
 
-**Version:** 2.1.0
+**Version:** 2.2.0
 
 **Language:** Go
 
 **Project type:** Persistent, embedded key-value database
 
-**Status:** V2.1.0 current; V2.2.0 planned. This document describes the V2.1.0 implementation; historical results are labeled by version. See [v2.2-spec.md](./v2.2-spec.md) for the proposed next version.
+**Status:** V2.2.0 release candidate. Historical results are labeled by version.
 
 ## 1. Project Overview
 
@@ -29,11 +29,11 @@ kminv is an embedded, single-instance database. Opening the same database concur
 * Reason explicitly about failure modes, data integrity, and synchronization.
 * Validate every optimization against reproducible benchmarks.
 
-### 1.3 Non-goals for V2.1.0
+### 1.3 Non-goals for V2.2.0
 
-kminv V2.1.0 does not implement:
+kminv V2.2.0 does not implement:
 
-* SQL, transactions, or multi-key atomic operations.
+* SQL or general transactions with snapshot reads and read-modify-write isolation. Ordered atomic write batches are supported.
 * A network server or distributed replication.
 * Multiple processes accessing the same database simultaneously.
 * A B-tree or LSM-tree on-disk storage architecture.
@@ -46,7 +46,7 @@ kminv V2.1.0 does not implement:
 
 ### 2.1 The log is authoritative
 
-The append-only log contains the history of committed mutations. The in-memory index is derived from that history and is reconstructed directly from the log on startup.
+The append-only log is the authoritative record of mutations. It can also contain a complete, unacknowledged unit after a crash. The in-memory index is derived from the log and is reconstructed on startup.
 
 ### 2.2 Append instead of overwrite
 
@@ -100,6 +100,7 @@ The database supports three core data operations plus storage maintenance and di
 * **Set:** Store or replace the value associated with a key.
 * **Get:** Retrieve the current value associated with a key.
 * **Delete:** Remove a key from the logical database.
+* **Write:** Apply an ordered batch of sets and deletes atomically.
 * **Compact:** Rewrite the log with live records only and atomically replace the active log file.
 * **Stats:** Capture an instantaneous snapshot of storage, recovery, compaction, and operation metrics.
 
@@ -171,6 +172,16 @@ func (db *DB) Delete(key []byte) error
 
 func (db *DB) Compact() error
 
+func NewWriteBatch() *WriteBatch
+
+func (b *WriteBatch) Set(key, value []byte)
+
+func (b *WriteBatch) Delete(key []byte)
+
+func (b *WriteBatch) Reset()
+
+func (db *DB) Write(batch *WriteBatch) error
+
 func (db *DB) Stats() Stats
 
 func (s Stats) Sub(prev Stats) Stats
@@ -185,11 +196,11 @@ Opens or creates a database at the supplied path.
 Responsibilities:
 
 1. Acquire the exclusive single-instance lock at `<log path>.lock` (rejecting duplicate opens from both the same process and other processes with `ErrDatabaseLocked`).
-2. Remove any orphan `<log path>.compact` file left behind by an interrupted prior compaction.
+2. Remove orphan `<log path>.compact` and `<log path>.upgrade` files left by an interrupted operation.
 3. Open or create the authoritative log, releasing the lock if opening fails.
 4. Validate the file header.
 5. Recover and validate the authoritative log sequentially using buffered I/O, repairing only a clearly incomplete final tail, and rebuild the bit-packed in-memory index and exact `liveBytes` accounting.
-6. Return a usable `DB` instance only after successful initialization; release both the log handle and the lock if recovery fails.
+6. Upgrade a recovered format 1 log using a synced separate copy, then return a usable `DB`; release resources if initialization fails.
 
 If unrecoverable corruption is detected, `Open` returns an error.
 
@@ -237,6 +248,12 @@ Rules:
 
 Reclaims dead space from overwritten and deleted records by writing all live records to `<log path>.compact`, syncing the temporary file, and atomically replacing `<log path>`. See Section 10 for the full protocol and crash-state matrix.
 
+### Atomic `WriteBatch`
+
+`NewWriteBatch` creates an ordered list of set and delete operations. `Set` and `Delete` copy their input slices; `Write` validates the batch and commits it as one atomic unit. Operations on a repeated key take effect in order. A batch can be reset and reused after `Write` returns but is not safe for concurrent mutation or reuse during a write.
+
+An encoded batch is limited to 16 MiB and 65,536 operations. Empty batches are successful no-ops on a healthy open database; a nil batch is an error. A batch provides atomic writes, not snapshot reads or a general read-modify-write transaction. Separate `Get` calls may observe different committed states.
+
 ### 4.6 `Stats` and `Stats.Sub`
 
 `Stats()` takes a read lock and returns a metrics snapshot without disk I/O. `BloatRatio` is `DeadBytes / (FileSizeBytes - logHeaderSize)` (or `0` when the log contains no payload). The Get counter is atomic and may advance while the other fields are being read.
@@ -249,12 +266,12 @@ Closes the database safely.
 
 It must:
 
-1. Cancel and wait for the optional background scheduler.
+1. Stop commit admission and wait for accepted work; cancel and wait for the optional background scheduler.
 2. Wait for any active manual compaction, then mark the instance closed while holding `db.mu`.
 3. Close the log and release the single-instance lock even if log closure fails.
 4. Return log-close and/or lock-release errors, preserving both via `errors.Join` when both fail.
 
-Operations may continue while `Close` waits for an active compaction. Once marked closed, the instance remains terminally closed even if log closure or lock release returns an error. Repeated `Close()` calls return `nil`.
+Reads may continue while `Close` waits for active compaction; new writes are rejected after commit admission closes. Once marked closed, the instance remains terminally closed even if log closure or lock release returns an error. Repeated `Close()` calls return `nil`.
 
 ### 4.8 CLI boundary
 
@@ -265,6 +282,11 @@ SET <key> <value>
 GET <key>
 DELETE <key>
 HAS <key>
+BATCH BEGIN
+BATCH SET <key> <value>
+BATCH DELETE <key>
+BATCH COMMIT
+BATCH DISCARD
 COMPACT
 STATS
 HELP
@@ -276,9 +298,11 @@ The CLI enables automatic compaction only when started with `-auto-compact`. Sta
 
 Commands are case-insensitive. Arguments are separated by whitespace, and double quotes preserve spaces or represent empty arguments. Values are displayed as terminal text rather than a lossless binary representation. Invalid commands, argument counts, and unterminated quotes are reported while the session continues. `EXIT`, `QUIT`, EOF, and input errors close the database exactly once; close errors are returned to the CLI process.
 
+During a batch, `GET` and `HAS` see committed state; ordinary `SET` and `DELETE` are rejected. Discard, exit, and EOF clear staged operations. A commit error also clears the staged batch and may report an unknown write outcome.
+
 ## 5. On-Disk Log Format
 
-The database uses a binary append-only log. Its format is unchanged from V1.x and V2.0.0.
+The database uses a binary append-only log. Format 2 preserves individual record encoding and adds frames for atomic batches.
 
 ### 5.1 File header
 
@@ -287,9 +311,9 @@ Every log starts with a 12-byte header.
 | Field | Size | Encoding |
 | ----- | ----- | ----- |
 | Magic | 8 bytes | ASCII `MINIKVDB` |
-| Version | 4 bytes | Unsigned big-endian integer; value `1` |
+| Version | 4 bytes | Unsigned big-endian integer; current value `2` |
 
-A missing or truncated header is an initialization error. An unrecognized magic or unsupported version is not silently repaired.
+An empty file is initialized with a new format 2 header. A nonempty file with a truncated header is an initialization error. An unrecognized magic or unsupported version is not silently repaired.
 
 ### 5.2 Record layout
 
@@ -336,6 +360,26 @@ Before encoding or after decoding, a record must satisfy:
 7. The complete record fits within the supported maximum size.
 
 The codec validates lengths before allocation or slicing so malformed records cannot cause unbounded allocations, integer overflow, or panics.
+
+### 5.5 Atomic batch frame and upgrade
+
+A format 2 log can contain standalone records and batch frames. All integer fields are big-endian:
+
+| Field | Size | Meaning |
+|---|---:|---|
+| Magic | 4 bytes | ASCII `KMB2` |
+| Total frame size | 4 bytes | Entire frame, including header and footer |
+| Operation count | 4 bytes | Number of enclosed records |
+| Header CRC-32 | 4 bytes | IEEE CRC-32 of the first 12 header bytes |
+| Records | Variable | Ordinary encoded set and delete records, in order |
+| Frame CRC-32 | 4 bytes | IEEE CRC-32 of the header and records |
+| Footer magic | 4 bytes | ASCII `END2` |
+
+Frames are limited to 16 MiB and 65,536 operations. The index points directly to individual records inside a frame, retaining the single-record lookup path. Frame overhead is counted as dead bytes and can be reclaimed by compaction.
+
+Recovery validates the complete frame before applying its operations. A clearly incomplete trailing frame is truncated and synced; an invalid complete frame is rejected. A complete unacknowledged frame can survive a crash. CRC detects many forms of damage but cannot guarantee detection of every corruption.
+
+Opening format 1 first recovers it, then copies the recovered log to `.upgrade` with a format 2 header, syncs and closes the copy, and publishes it through the log replacement path. Record offsets are unchanged. An interrupted operation may leave an orphan `.upgrade`, removed on the next open. This requires temporary disk space; older releases reject format 2, so retain a pre-upgrade backup if rollback is needed.
 
 ## 6. Shared Record Model
 
@@ -407,6 +451,11 @@ kminv lives in a single package named `kminv`, separated by responsibility:
 * Implements `Open`, `Get`, `Set`, `Delete`, `Close`, rollback, and buffered startup `recover()`.
 * Coordinates the lock, filesystem seam (`storageFS`), log, bit-packed index, codec, and counters.
 
+### 8.1.1 `batch.go` — Atomic writes and group commit
+
+* Defines the ordered `WriteBatch` API and the bounded admission and commit queue.
+* Groups independent recovery units for append and sync, then publishes their index updates together under the database lock.
+
 ### 8.2 `index.go` — Bit-packed index helpers
 
 * Implements `packIndexEntry` and `unpackIndexEntry` with strict 43-bit offset and 21-bit size bounds enforcement.
@@ -438,7 +487,7 @@ kminv lives in a single package named `kminv`, separated by responsibility:
 
 ### 8.8 `lock.go`, `lock_unix.go`, `lock_windows.go` — Single-instance locking
 
-* Enforces single-instance ownership of `<log path>.lock` using an in-process canonical-path map plus `syscall.Flock` (`LOCK_EX | LOCK_NB`) on Unix and `windows.LockFileEx` (`LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY`) on Windows.
+* Enforces single-instance ownership of `<log path>.lock` using an in-process normalized absolute-path map plus `syscall.Flock` (`LOCK_EX | LOCK_NB`) on Unix and `windows.LockFileEx` (`LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY`) on Windows.
 * Leaves the 0-byte `.lock` file on disk after `Close()` to avoid inode-replacement races.
 
 ### 8.9 Tests
@@ -471,9 +520,9 @@ During replay:
 * A valid `DELETE` removes `key` from `db.index` and subtracts its previous physical size from `db.liveBytes`.
 * `recoveryDuration`, `recoveryRecordsScanned`, and `recoveryBytesTruncated` are captured for `Stats()`.
 
-### 9.2 Orphan compaction file cleanup
+### 9.2 Orphan temporary file cleanup
 
-After acquiring `<log path>.lock` and before opening the log, `Open()` removes `<log path>.compact` if it exists (ignoring `os.ErrNotExist`).
+After acquiring `<log path>.lock` and before opening the log, `Open()` removes orphan `<log path>.compact` and `<log path>.upgrade` files if present (ignoring `os.ErrNotExist`).
 
 ### 9.3 Recoverable tail damage
 
@@ -481,6 +530,7 @@ The following cases are treated as an incomplete final append:
 
 1. Fewer than 4 remaining bytes at EOF (partial record-length prefix).
 2. A valid declared record length (`13 <= recordLength <= maxRecordLength`) whose frame extends beyond EOF.
+3. A partial trailing batch header, or a valid batch header whose declared frame extends beyond EOF.
 
 In these cases, recovery preserves all prior validated records, truncates the log to the exact last valid boundary (`offset`), calls `Sync()`, and continues startup.
 
@@ -490,6 +540,7 @@ Startup fails if it encounters:
 
 * An invalid or truncated file header, or unsupported format version.
 * An unknown operation code or invalid CRC-32 checksum in a complete record.
+* An invalid complete batch header, footer, checksum, record, or operation count.
 * Inconsistent, impossible (`< 13`), or oversized (`> maxRecordLength`) record lengths.
 * Corruption within the middle of the log.
 
@@ -505,7 +556,7 @@ Recovery never scans arbitrary bytes looking for a next record.
 4. Take the exclusive lock. Sequentially read and validate all committed records appended since the cutoff, append them to the temporary log, and reconcile overwrites and deletes in the new index and live-byte count. Flush, sync again, and close the temporary log.
 5. Atomically publish `<log path>.compact` over `<log path>`:
    * **Unix:** `Rename`, `SyncDir(parentDir)`, open the new `<log path>`, close the old handle.
-   * **Windows:** Close the active `<log path>` handle (while keeping `<log path>.lock` held), `MoveFileEx(..., MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)`, `SyncDir`, reopen `<log path>`.
+   * **Windows:** Close the active `<log path>` handle (while keeping `<log path>.lock` held), call `MoveFileEx(..., MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)`, then reopen `<log path>`. The `SyncDir` abstraction is a no-op on Windows.
 6. Install the new index, log handle, live-byte count, and file size; update compaction metrics; release the lock. Only one compaction runs at a time. The final replay, sync, and publication still block foreground operations; replayed delta records can themselves create dead bytes.
 
 The optional scheduler checks bloat and size at its configured interval. It triggers immediately at the hard threshold, or at the soft threshold after the idle window since the last successful log mutation. It skips an already-running compaction and reports other background errors through `OnError` if supplied.
@@ -529,12 +580,13 @@ Each DB has a fixed 4 × 4,096 array of atomic 32-bit counters. A successful `Ge
 
 ### 11.1 Mutation ordering
 
-1. Validate the request and encode the record.
-2. Record `previousEnd` from `Stat()`.
-3. Validate bit-packed index bounds (for `SET`).
-4. Append the complete record via `WriteAt` (rejecting both I/O errors and short writes).
-5. Call `File.Sync`.
-6. Update `db.index`, `db.liveBytes`, `db.fileSize`, and operation counters.
+1. Validate the request, reserve queue capacity, and encode its record or batch frame.
+2. Enqueue it as a separate recovery unit. A leader groups already-waiting requests without an artificial collection delay; an individual batch is not split.
+3. Under the database lock, record `previousEnd`, validate prospective index offsets, and append the cohort. Short writes are errors.
+4. Call `File.Sync` once for the cohort, then publish its index and accounting updates.
+5. Release the lock and notify callers. Independent requests share a sync, not a transaction.
+
+Queue reservations are bounded to 64 MiB of encoded data and 65,536 operations; an active cohort is bounded separately to 16 MiB and 65,536 operations. Caller-owned batch data and allocation overhead are outside those limits. A separate queue mutex permits admission while a prior cohort syncs; writers wait for capacity and wake when admission closes.
 
 ### 11.2 Failed writes and ambiguous outcomes
 
@@ -547,8 +599,8 @@ If appending or synchronizing fails:
 Outcome rules:
 
 * **Rollback confirmed (truncate + rollback sync succeed):** Restore `db.fileSize = previousEnd`, return the original mutation error, and permit further operations.
-* **Rollback unconfirmed (truncate or rollback sync fails):** Transition to terminal `failed` state (`db.failed`), return joined errors, and reject subsequent `Get`, `Set`, `Delete`, and `Compact` calls until closed and reopened.
-* **Ambiguous write outcomes:** If a complete checksum-valid record reaches disk, `File.Sync` fails, and rollback truncation also fails, the caller receives an error and the instance enters `failed`, **yet the valid record remains on disk and will be recovered on the next `Open()`**. Callers must treat any write error triggering a failed state as **outcome unknown** until reopened and inspected.
+* **Rollback unconfirmed (truncate or rollback sync fails):** Transition to terminal `failed` state (`db.failed`); affected writes return an error matching `ErrWriteOutcomeUnknown`. Later operations rejected by the failed instance match `ErrDatabaseFailed`.
+* **Ambiguous write outcomes:** A complete checksum-valid unit may remain on disk after an unconfirmed rollback and be recovered on the next `Open()`. A post-sync publication failure also yields an unknown outcome. A crash or lost response can leave an outcome unknown even without a returned error. Close, reopen, and inspect application state before deciding whether to retry.
 
 ### 11.3 Failed-state behavior
 
@@ -562,11 +614,11 @@ Outcome rules:
 
 ### 12.2 Single-instance locking
 
-Enforced on `<log path>.lock` via an in-process canonical-path map (case-folded on Windows) plus OS non-blocking exclusive locks (`flock` on Unix, `LockFileEx` on Windows). Abnormal process termination automatically releases the OS lock. Exclusivity is reliable on local filesystems and is not guaranteed across NFS/SMB.
+Enforced on `<log path>.lock` via an in-process normalized absolute-path map (case-folded on Windows) plus OS non-blocking exclusive locks (`flock` on Unix, `LockFileEx` on Windows). The path normalization does not resolve symbolic links. Abnormal process termination automatically releases the OS lock. Exclusivity depends on filesystem locking semantics and is not guaranteed across NFS/SMB.
 
 ### 12.3 Close semantics
 
-`Close` cancels and waits for the optional scheduler, then waits for any active compaction. It locks, marks the DB closed, closes the log, and releases the file lock even if log closure fails. Repeated calls return `nil`.
+`Close` stops new commit admission, wakes waiting writers, and waits for accepted cohorts. It cancels and waits for the optional scheduler and waits for active compaction. It then marks the DB closed, closes the log, and releases the file lock even if log closure fails. Repeated calls return `nil`.
 
 ## 13. Historical Note: Index Snapshots (Removed in V1.1.0)
 
@@ -633,9 +685,83 @@ The suite uses `for b.Loop()` (Go 1.24+) and reports `MB-disk`, `%-bloat`, `MB-r
 | `BenchmarkDBMixedWorkload` (95r/5w uniform / zipf) | p50 0.83–1.03 µs, p95 444–590 µs, p99 1.29–2.82 ms / p50 0.64–0.84 µs, p95 394–562 µs, p99 1.30–2.15 ms |
 | `BenchmarkDBCompact` (10k / 50k / 100k live, 50% bloat) | 16–19 ms (2.76 MB) / 84–107 ms (13.78 MB) / 161–189 ms (27.56 MB reclaimed) |
 
-V2.1.0 also includes opt-in GB-scale tests in `scale_test.go`, `cache_compare_linux_test.go`, and `foreground_compare_test.go`. The cache test compares the same Zipfian trace across random and heat-packed layouts and reports process storage reads and system-wide swap counters. Its Linux eviction hint is advisory, and WSL guest storage reads can be served by the host cache. Exploratory runs are workload-specific and are not a general performance guarantee; run the tests on the target system before drawing conclusions.
+The repository also includes opt-in GB-scale tests in `scale_test.go`, `cache_compare_linux_test.go`, and `bench/peer/scale_test.go`. The cache test compares the same Zipfian trace across random and heat-packed layouts and reports process storage reads and system-wide swap counters. Its Linux eviction hint is advisory, and WSL guest storage reads can be served by the host cache. Exploratory runs are workload-specific and are not a general performance guarantee; run the tests on the target system before drawing conclusions.
+
+### 15.2 V2.2 performance comparisons
+
+These are exploratory measurements, not universal performance guarantees. Tests ran in WSL2 Linux/amd64 with Go 1.26 on an Intel i7-13700HX. Filesystem caching, durability implementation, background work, and system load affect results. The KMinV revisions were v2.0 `f102b5ed`, v2.1 `0621bd4b`, and v2.2 `b6be0dbf`.
+
+**Version microbenchmarks.** Six alternating one-second samples per version used 256-byte values, one key per writer, and synchronous writes. Numbers are medians; the write figures are aggregate benchmark time per operation, not individual request latency. The cached `Get` uses one hot key.
+
+| Version | One writer, µs/op | 16 writers, µs/op | Cached Get, ns/op |
+|---|---:|---:|---:|
+| v2.0 | 589 | 582 | 431 |
+| v2.1 | 542 | 602 | 481 |
+| v2.2 | 600 | 86 | 517 |
+
+The v2.2 16-writer median corresponds to about 11,583 operations/s versus 1,662 for v2.1 (approximately 7×). Group commit amortizes syncs in this workload. The short samples did not establish a clear v2.1/v2.2 difference for single-writer time or cached `Get`; they also do not imply that every workload improves.
+
+The following table reports individual request latency for the same 16-writer test, as the median of each percentile across the six samples. Syncs per operation are likewise the sample median; these values are not the same as the aggregate time per operation above.
+
+| Version | Write p50 | Write p95 | Write p99 | Syncs/op |
+|---|---:|---:|---:|---:|
+| v2.0 | 8.25 ms | 15.64 ms | 22.01 ms | 1.000 |
+| v2.1 | 9.17 ms | 13.61 ms | 16.75 ms | 1.000 |
+| v2.2 | 1.16 ms | 2.71 ms | 4.35 ms | 0.125 |
+
+**Large Zipfian dataset.** Each run loaded 118,784 keys with 64 KiB values (7.25 GiB logical data), warmed up 10,000 reads, then measured 40,000 read-only and 40,000 mixed operations with four workers. The mixed workload uses 95% reads and 5% synchronous writes. The table gives the median and range of three runs in operations/s. Throughput includes full-value validation, while per-call timings exclude validation. The KMinV versions were alternated; Pebble ran afterward.
+
+| Engine | Read-only median (range), ops/s | Mixed median (range), ops/s | Initial reopen range |
+|---|---:|---:|---:|
+| v2.0 | 15,605 (11,161–20,149) | 9,343 (2,630–10,255) | 16.7–44.4 s |
+| v2.1 | 43,108 (42,720–52,754) | 12,537 (2,798–14,807) | 7.4–54.7 s |
+| v2.2 | 48,299 (40,679–53,458) | 14,219 (3,275–14,903) | 7.0–39.5 s |
+| Pebble 1.1.5 | 25,639 (22,126–29,161) | 7,656 (7,395–9,995) | 0.12–0.16 s |
+
+The read trace touched 9,212 distinct keys, roughly 576 MiB of values, within the larger database. Guest and host caches were not controlled; the results do not measure a 7.25 GiB cold working set. There was substantial system drift: the third KMinV round was much slower for the mixed workload, and Pebble's trials were not interleaved. Pebble uses a different storage architecture and automatic background compaction; reopen and throughput figures are observations under these conditions, not a definitive engine ranking.
+
+For v2.2, individual call latencies are shown below as the median of the three per-run percentiles; the last column gives the range of per-run p99 values. These measurements exclude full-value validation and do not include compaction.
+
+| Workload and operation | p50 | p95 | p99 | p99 range across runs |
+|---|---:|---:|---:|---:|
+| Read-only GET | 0.023 ms | 0.313 ms | 0.778 ms | 0.530–1.414 ms |
+| 95/5 mixed GET | 0.030 ms | 1.230 ms | 2.234 ms | 2.083–11.312 ms |
+| 95/5 mixed SET | 1.227 ms | 2.837 ms | 3.655 ms | 3.507–15.940 ms |
+
+**Foreground operations during manual compaction.** Four workers used the same Zipfian distribution and a 20 ms think time. V2.0 stopped foreground calls for its compaction; v2.1 and v2.2 performed foreground operations during online copy. Results below are ranges over three trials; GET p99 values refer to individual calls, not aggregate throughput.
+
+| Version | Compaction duration | GET p99 | Longest observed GET or SET |
+|---|---:|---:|---:|
+| v2.0 | 86–156 s | Not meaningful: four GET samples per run | 86–156 s (GET) |
+| v2.1 | 150–167 s | 8.0–13.9 ms | 3.8–5.7 s |
+| v2.2 | 150–170 s | 10.3–13.2 ms | 3.3–5.8 s |
+
+Online compaction substantially reduced the period of total foreground blocking compared with v2.0 in this test. It did not establish a v2.2 latency improvement over v2.1. Long writes can hold the database lock during sync; compaction's final replay and publication also need exclusive access. Pebble's compaction was not measured as an equivalent manual operation.
+
+**Peer microbenchmarks.** Separate, sequential, unpaired WSL runs compared KMinV v2.2, Bitcask v2.2.0, bbolt v1.5.1, and Pebble v1.1.5. Each result is the median of three one-second samples using 256-byte values. Writes request synchronous durability; bbolt uses a transaction per write. Cached reads return caller-owned values. These tests did not control equivalent compaction or establish general rankings.
+
+| Engine | One writer, µs/op | Four writers, µs/op | 16 writers, µs/op | Cached Get, ns/op |
+|---|---:|---:|---:|---:|
+| KMinV v2.2 | 1,050 | 654 | 190 | 747 |
+| Bitcask | 1,443 | 1,477 | 1,356 | 23,810 |
+| bbolt | 781 | 1,004 | 945 | 1,017 |
+| Pebble | 982 | 550 | 139 | 402 |
+
+The peer microbenchmarks and large-dataset test cover selected workloads rather than a comprehensive comparison of engines, storage devices, cache conditions, crash behavior, or production configurations.
 
 ## 16. Implementation Summary
+
+The major design choices followed the same embedded, single-instance model:
+
+| Version | Decision and reason | Main tradeoff |
+|---|---|---|
+| v1.0 | Use an append-only log as authoritative storage and rebuild the in-memory index on open. | Simple recovery model, with startup replay and dead log records. |
+| v1.1 | Remove index snapshots after the measured validation cost exceeded replay; enforce single-instance locking and introduce fault-injection seams. | Startup still depends on log replay; local locking limits concurrent access to one instance. |
+| v2.0 | Pack offset and size into index entries, buffer recovery, and compact the log to improve reads, startup, and space reclamation. | The packed representation limits offsets and sizes; original compaction blocked foreground operations. |
+| v2.1 | Allow concurrent reads and copy the compaction snapshot online, then reconcile concurrent writes under the lock. | Foreground operations can continue during copying, but final publication and slow synchronous writes can still block them. |
+| v2.2 | Frame batches as atomic recovery units and share syncs between independent concurrent writes. | Format 1 databases require a one-way upgrade; queue and framing add overhead, and a batch is not a general transaction. |
+
+The sections below summarize the implementation history; earlier sections describe the current format and failure behavior. This is a record of the main decisions, not an exhaustive log of every experiment or rejected alternative.
 
 ### V1.0 — Core Storage Engine
 
@@ -662,78 +788,25 @@ V2.1.0 also includes opt-in GB-scale tests in `scale_test.go`, `cache_compare_li
 * Added heat-sorted paced pre-copy, delta replay, and opt-in automatic compaction.
 * Added concurrency, fault, process-termination, and large-scale comparison tests. WSL race tests and the native Windows database test suite have passed; macOS test binaries have been cross-compiled but not run on macOS.
 
-### V2.2.0 - Atomic Batches and Group Commit (Planned)
+### V2.2.0 - Atomic Batches and Group Commit
 
-The planned design adds crash-atomic multi-key batches and shares syncs among concurrent requests. It introduces checked version 2 log framing and a safe upgrade for version 1 logs; old binaries reject upgraded logs. Exact framing, cross-platform migration, resource limits, and queue/lifecycle coordination remain open. It retains the embedded, single-instance point-operation model; see [v2.2-spec.md](./v2.2-spec.md). None of these features is implemented yet.
+Atomic `WriteBatch` operations group ordered sets and deletes into one recoverable unit. The CLI stages them explicitly; reads see committed state, and separate reads do not form a snapshot. Concurrent `Set`, `Delete`, and `Write` requests can share a sync without becoming one transaction. A separate queue mutex permits admission during a sync; no artificial delay is added to gather work. Queue reservations are bounded to 64 MiB and 65,536 operations; a cohort is bounded separately to 16 MiB and 65,536 operations. Caller-owned data and the active cohort are outside the queue bound.
 
-## 17. Repository Structure
+Each cohort appends its independent units, syncs, then publishes index updates under the database lock. A confirmed rollback returns an error without publishing; an unconfirmed rollback or post-sync publication failure returns `ErrWriteOutcomeUnknown` and puts the instance in a failed state. Later rejected operations report `ErrDatabaseFailed`. An unacknowledged write can survive a crash, so callers need their own idempotency strategy. Compaction copies live records without original frame overhead, then replays concurrent standalone records and whole batch frames. Frame overhead counts as dead bytes and is reclaimable by later compaction.
 
-```
-kminv/
-├── cmd/
-│   └── kminv/
-│       ├── main.go
-│       ├── repl.go
-│       └── repl_test.go
-├── go.mod
-├── go.sum
-├── db.go
-├── index.go
-├── record.go
-├── log.go
-├── compact.go
-├── sketch.go
-├── auto_compact.go
-├── stats.go
-├── fs.go
-├── fs_unix.go
-├── fs_windows.go
-├── lock.go
-├── lock_unix.go
-├── lock_windows.go
-├── db_test.go
-├── index_test.go
-├── record_test.go
-├── log_test.go
-├── recovery_test.go
-├── lock_test.go
-├── fault_injection_test.go
-├── compact_test.go
-├── sketch_test.go
-├── auto_compact_test.go
-├── online_crash_test.go
-├── scale_test.go
-├── foreground_compare_test.go
-├── cache_compare_linux_test.go
-├── verifiable_recovery_test.go
-├── stats_test.go
-├── db_bench_test.go
-├── design.md
-├── srs.md
-└── README.md
-```
+Windows replacement retries access-denied and sharing-violation failures up to 10 times, with 5 ms pauses between attempts; persistent failures are reported. The nominal pauses total 50 ms, but scheduling and filesystem calls can take longer. WSL scale tests observed occasional multi-second foreground pauses during compaction, including slow write syncs that block reads. Periodic pre-copy sync was explored only in test code and is not part of production. Process-termination tests do not simulate power loss; validate latency and durability assumptions on deployment storage.
 
-## 18. Design Risks and Trade-offs
+## 17. Design Risks and Trade-offs
 
 * **Online compaction pauses:** Snapshot cloning and final delta replay, sync, rename, reopen, and old-handle close require exclusive access. A large delta or slow filesystem can still produce long pauses. An initial snapshot sync outside the lock reduces the amount of dirty data left for the final sync, at the cost of an additional sync and a potentially larger delta.
 * **Pacing:** The average-rate limiter is simple but allows catch-up bursts following stalls. Manual compaction targets 50 MiB/s; auto-compaction is configurable. Slower pre-copy can increase the final delta.
 * **Read heat:** A fixed 64 KiB approximate sketch avoids per-key growth; collisions and non-atomic whole-sketch decay can affect ordering. Decay adds work to the read that triggers it.
-* **Synchronous writes:** Calling `File.Sync` per mutation limits write throughput (~0.11–0.26 ms/op on native Windows; ~0.77–1.42 ms/op on WSL2 `.vhdx`) in exchange for a clear durability boundary.
+* **Synchronous writes:** A cohort sync provides a clear durability boundary but can limit throughput and block reads while storage is slow. Group commit can share that sync among concurrent writes; individual write latency depends on the workload and storage.
 * **Disk read per lookup:** Keeping values out of RAM holds index memory to ~51.0 B/key at 100k keys while 1-syscall `Get()` keeps lookups at ~3 µs on Windows and ~0.5–0.9 µs on Linux from the OS page cache.
 * **Local-filesystem locking and directory durability:** OS file locking (`flock` / `LockFileEx`) is reliable on local filesystems but not guaranteed across NFS/SMB. Parent-directory syncing is performed during Unix compaction replacement, not initial file creation.
 
-## 19. Definition of Done for V2.0.0
+## 18. Design Summary
 
-* [x] Bit-packed `uint64` index (`43-bit offset | 21-bit size`), bounds validation, exact `liveBytes`/`deadBytes` accounting, and 1-syscall `Get()`.
-* [x] 128 KB buffered sequential `recover()` preserving V1.1.0 tail-truncation and corruption rejection semantics.
-* [x] Synchronous crash-safe `Compact()` with atomic cross-OS publish, orphan `.compact` cleanup on `Open()`, and full crash-state matrix tests.
-* [x] `storageFS` seam and `TestVerifiableRecoveryMatrix` passing all 30 seeded crash scenarios under `-race`.
-* [x] Zero-I/O `DB.Stats()`, `Stats.Sub()`, and CLI `COMPACT` / `STATS` commands with test coverage.
-* [x] Workload-driven benchmark suite (`b.Loop()`, `-count=6`) validating V1.1.0 → V2.0.0 deltas on Windows plus a Linux/WSL2 baseline for V2.1.0+.
-* [x] `go test -race ./...` passes and cross-OS builds (`linux/amd64`, `darwin/arm64`, `darwin/amd64`, `windows/amd64`) succeed.
-
-## 20. Design Summary
-
-kminv V2.1.0 is an embedded, single-instance key-value storage engine built around an append-only CRC-32 binary log and a bit-packed in-memory hash index.
+kminv V2.2.0 is an embedded, single-instance key-value storage engine built around an append-only CRC-32 binary log and a bit-packed in-memory hash index. It supports atomic write batches and group commit for concurrent mutations.
 
 The log remains authoritative and is rebuilt via buffered sequential replay on startup. Single-instance locking prevents concurrent corruption; mutations are synchronized before updating the index; failed writes roll back or enter a terminal failed state. Reads run concurrently, and heat-sorted online compaction copies while foreground operations continue, then reconciles the delta and publishes under an exclusive lock. Automatic compaction is opt-in.

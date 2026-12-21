@@ -8,9 +8,10 @@ import (
 )
 
 const (
-	logHeaderSize = 12
-	logVersion    = uint32(1)
-	logMagic      = "MINIKVDB"
+	logHeaderSize    = 12
+	logVersion       = uint32(2)
+	legacyLogVersion = uint32(1)
+	logMagic         = "MINIKVDB"
 )
 
 type storageFile interface {
@@ -23,8 +24,9 @@ type storageFile interface {
 }
 
 type logFile struct {
-	file storageFile
-	path string
+	file    storageFile
+	path    string
+	version uint32
 }
 
 func openLog(path string) (*logFile, error) {
@@ -37,7 +39,7 @@ func openLogWithFS(fs storageFS, path string) (*logFile, error) {
 		return nil, fmt.Errorf("open log %q: %w", path, err)
 	}
 
-	log := &logFile{file: file, path: path}
+	log := &logFile{file: file, path: path, version: logVersion}
 	info, err := file.Stat()
 	if err != nil {
 		_ = file.Close()
@@ -76,11 +78,13 @@ func openLogWithFS(fs storageFS, path string) (*logFile, error) {
 		_ = file.Close()
 		return nil, fmt.Errorf("validate log %q: invalid magic", path)
 	}
-	if version := binary.BigEndian.Uint32(header[8:]); version != logVersion {
+	version := binary.BigEndian.Uint32(header[8:])
+	if version != logVersion && version != legacyLogVersion {
 		_ = file.Close()
 		return nil, fmt.Errorf("validate log %q: unsupported version %d", path, version)
 	}
 
+	log.version = version
 	return log, nil
 }
 

@@ -15,6 +15,7 @@ type database interface {
 	Set([]byte, []byte) error
 	Get([]byte) ([]byte, bool, error)
 	Delete([]byte) error
+	Write(*kminv.WriteBatch) error
 	Compact() error
 	Stats() kminv.Stats
 	Close() error
@@ -58,7 +59,13 @@ func runInteractiveREPL(db database, output io.Writer) error {
 	})
 }
 
+type replSession struct {
+	db    database
+	batch *kminv.WriteBatch
+}
+
 func runREPLWithReadLine(db database, output io.Writer, showPrompt bool, readLine func() (string, error)) (resultErr error) {
+	session := &replSession{db: db}
 	closed := false
 	finish := func(err error) error {
 		if closed {
@@ -87,12 +94,18 @@ func runREPLWithReadLine(db database, output io.Writer, showPrompt bool, readLin
 				if _, writeErr := fmt.Fprintln(output); writeErr != nil {
 					return finish(fmt.Errorf("write output: %w", writeErr))
 				}
+				if session.batch != nil {
+					session.batch = nil
+					if _, writeErr := fmt.Fprintln(output, "Batch discarded."); writeErr != nil {
+						return finish(fmt.Errorf("write output: %w", writeErr))
+					}
+				}
 				return finish(nil)
 			}
 			return finish(fmt.Errorf("read input: %w", err))
 		}
 
-		exit, commandErr := executeCommand(db, output, line)
+		exit, commandErr := executeCommand(session, output, line)
 		if commandErr != nil {
 			if writeErr := writeCommandError(output, commandErr); writeErr != nil {
 				return finish(writeErr)
@@ -104,7 +117,8 @@ func runREPLWithReadLine(db database, output io.Writer, showPrompt bool, readLin
 	}
 }
 
-func executeCommand(db database, output io.Writer, line string) (bool, error) {
+func executeCommand(session *replSession, output io.Writer, line string) (bool, error) {
+	db := session.db
 	args, err := parseArguments(line)
 	if err != nil {
 		return false, err
@@ -123,16 +137,30 @@ func executeCommand(db database, output io.Writer, line string) (bool, error) {
 		if len(args) != 1 {
 			return false, fmt.Errorf("%s takes no arguments", strings.ToUpper(args[0]))
 		}
+		if session.batch != nil {
+			session.batch = nil
+			if _, err := fmt.Fprintln(output, "Batch discarded."); err != nil {
+				return false, fmt.Errorf("write output: %w", err)
+			}
+		}
 		if _, err := fmt.Fprintln(output, "Goodbye."); err != nil {
 			return false, fmt.Errorf("write output: %w", err)
 		}
 		return true, nil
 	case "SET":
+		if session.batch != nil {
+			return false, fmt.Errorf("batch active; use BATCH SET, BATCH COMMIT, or BATCH DISCARD")
+		}
 		return false, setCommand(db, output, args)
 	case "GET":
 		return false, getCommand(db, output, args)
 	case "DELETE":
+		if session.batch != nil {
+			return false, fmt.Errorf("batch active; use BATCH DELETE, BATCH COMMIT, or BATCH DISCARD")
+		}
 		return false, deleteCommand(db, output, args)
+	case "BATCH":
+		return false, session.batchCommand(output, args)
 	case "HAS":
 		return false, hasCommand(db, output, args)
 	case "COMPACT":
@@ -141,6 +169,75 @@ func executeCommand(db database, output io.Writer, line string) (bool, error) {
 		return false, statsCommand(db, output, args)
 	default:
 		return false, fmt.Errorf("unknown command %q; type HELP for available commands", args[0])
+	}
+}
+
+// batchCommand stages writes explicitly; ordinary reads see committed data.
+func (s *replSession) batchCommand(output io.Writer, args []string) error {
+	if len(args) < 2 {
+		return fmt.Errorf("usage: BATCH BEGIN|SET|DELETE|COMMIT|DISCARD")
+	}
+	op := strings.ToUpper(args[1])
+	switch op {
+	case "BEGIN":
+		if len(args) != 2 {
+			return fmt.Errorf("usage: BATCH BEGIN")
+		}
+		if s.batch != nil {
+			return fmt.Errorf("batch already active")
+		}
+		s.batch = kminv.NewWriteBatch()
+		_, err := fmt.Fprintln(output, "Batch started.")
+		return err
+	case "SET":
+		if len(args) != 4 {
+			return fmt.Errorf("usage: BATCH SET <key> <value>")
+		}
+		if s.batch == nil {
+			return fmt.Errorf("no active batch; use BATCH BEGIN")
+		}
+		s.batch.Set([]byte(args[2]), []byte(args[3]))
+		_, err := fmt.Fprintln(output, "QUEUED")
+		return err
+	case "DELETE":
+		if len(args) != 3 {
+			return fmt.Errorf("usage: BATCH DELETE <key>")
+		}
+		if s.batch == nil {
+			return fmt.Errorf("no active batch; use BATCH BEGIN")
+		}
+		s.batch.Delete([]byte(args[2]))
+		_, err := fmt.Fprintln(output, "QUEUED")
+		return err
+	case "COMMIT":
+		if len(args) != 2 {
+			return fmt.Errorf("usage: BATCH COMMIT")
+		}
+		if s.batch == nil {
+			return fmt.Errorf("no active batch; use BATCH BEGIN")
+		}
+		batch := s.batch
+		s.batch = nil
+		if err := s.db.Write(batch); err != nil {
+			if errors.Is(err, kminv.ErrWriteOutcomeUnknown) {
+				return fmt.Errorf("BATCH COMMIT failed; batch cleared, outcome unknown: %w", err)
+			}
+			return fmt.Errorf("BATCH COMMIT failed; batch cleared: %w", err)
+		}
+		_, err := fmt.Fprintln(output, "OK")
+		return err
+	case "DISCARD":
+		if len(args) != 2 {
+			return fmt.Errorf("usage: BATCH DISCARD")
+		}
+		if s.batch == nil {
+			return fmt.Errorf("no active batch; use BATCH BEGIN")
+		}
+		s.batch = nil
+		_, err := fmt.Fprintln(output, "Batch discarded.")
+		return err
+	default:
+		return fmt.Errorf("unknown BATCH command %q", args[1])
 	}
 }
 
@@ -184,6 +281,12 @@ func writeHelp(output io.Writer) error {
 		"  GET <key>           Display a value\n",
 		"  DELETE <key>        Delete a key\n",
 		"  HAS <key>           Check whether a key exists\n",
+		"  BATCH BEGIN         Start an atomic write batch\n",
+		"  BATCH SET <k> <v>   Queue a set in the batch\n",
+		"  BATCH DELETE <key>  Queue a delete in the batch\n",
+		"  BATCH COMMIT        Commit the queued writes atomically\n",
+		"  BATCH DISCARD       Discard the queued writes\n",
+		"  GET and HAS read committed data while a batch is active.\n",
 		"  COMPACT             Compact the log to reclaim dead space\n",
 		"  STATS               Display storage and operation statistics\n",
 		"  HELP                Show this help message\n",

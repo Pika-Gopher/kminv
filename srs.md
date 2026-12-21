@@ -1,6 +1,6 @@
 # kminv — Software Requirements Specification (V2.0.0 – V2.2.0)
 
-**Applies to:** `v2.0.0` (Released), `v2.1.0` (Released), `v2.2.0` (Planned)
+**Applies to:** `v2.0.0` (Released), `v2.1.0` (Released), `v2.2.0` (Release Candidate)
 
 **Baseline:** `v1.1.0`
 
@@ -189,23 +189,24 @@ func WithAutoCompact(cfg AutoCompactConfig) Option
 
   * Heat-packed vs. random-order layout on Zipfian workloads (including cache-constrained / cold-cache measurements).
 
-# Part 3: V2.2.0 - Atomic Batches & Group Commit (Planned)
+# Part 3: V2.2.0 - Atomic Batches & Group Commit
 
-The detailed design reference is [v2.2-spec.md](./v2.2-spec.md). V2.2 remains an embedded, single-instance, hash-indexed point-operation engine. Range/prefix scans, full transactions, snapshot reads, and network replication are out of scope.
+The implementation details and tradeoffs are in [design.md](./design.md). V2.2 remains an embedded, single-instance, hash-indexed point-operation engine. Range/prefix scans, full transactions, snapshot reads, and network replication are out of scope.
 
 ## 3.1 Atomic `WriteBatch`
 
 * Provide a batch of ordered set and delete operations with all-or-nothing visibility and crash recovery. Repeated keys are resolved in insertion order. Validate the entire batch before appending.
+* The CLI exposes explicit `BATCH BEGIN`, `BATCH SET`, `BATCH DELETE`, `BATCH COMMIT`, and `BATCH DISCARD` commands. Reads see committed data; plain mutations are rejected while a batch is active. Exit and EOF discard pending operations. Failed commits clear the pending batch and may have an unknown outcome.
 * Successful calls return only after the write is synced and published. Separate reads are not a snapshot. The precise public API and input/error edge cases remain under design.
 * Use explicit checked batch boundaries in log format version 2. A single `WriteAt` and `File.Sync()` do not by themselves guarantee crash atomicity. Recovery validates an entire unit before applying it and repairs only a clearly incomplete tail; complete corruption must not be silently discarded.
-* Keep the `MINIKVDB` magic. V2.2 must accept existing format 1 databases and upgrade them using a crash-safe separate-file procedure before v2.2 writes. Older binaries reject format 2. Exact migration, interruption handling, and cross-platform durability details remain to be specified and tested.
+* Keep the `MINIKVDB` magic. V2.2 accepts format 1 databases and upgrades a recovered log using a synced separate file before writes. Older binaries reject format 2; upgrade requires temporary space and is not reversible by an older binary.
 
 ## 3.2 Group commit
 
 * Coalesce independent concurrent `Set`, `Delete`, and `Write` requests into bounded cohorts sharing a sync. Each request remains a separate atomic unit; never split a user batch across cohorts.
 * Preserve linearizability and admission order. Publish updates only after sync succeeds; notify successful callers after publication. Do not add a deliberate delay for a lone writer.
-* Bound batch and queued work; writers wait when the queue is full and must wake on shutdown or failure. Numeric limits, configuration, and lifecycle coordination remain open.
-* On write or sync failure, attempt truncate to the previous end and sync the rollback. If rollback is unconfirmed, enter the failed state and report an unknown outcome. Crashes before acknowledgment can also leave outcomes unknown.
+* Limit a batch or cohort to 16 MiB encoded and 65,536 operations. Bound queued reservations separately to 64 MiB and 65,536 operations; waiting writers wake on shutdown. These limits are not runtime configurable.
+* On write or sync failure, attempt truncate to the previous end and sync the rollback. If rollback is unconfirmed, enter the failed state and return `ErrWriteOutcomeUnknown` for affected requests. Subsequent operations rejected because the instance already failed return `ErrDatabaseFailed` without marking their own outcomes unknown. Crashes before acknowledgment can also leave outcomes unknown.
 * Adapt online compaction, recovery, accounting, and close to the new format and queue. Ensure enqueueing can proceed during a previous sync.
 
 ## 3.3 Verification and benchmarks

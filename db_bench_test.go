@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -615,4 +617,73 @@ func benchmarkKeys(count int) [][]byte {
 		keys[i] = []byte(fmt.Sprintf("key-%0*d", benchmarkKeySize-len("key-"), i))
 	}
 	return keys
+}
+
+// BenchmarkConcurrentDurableSet measures concurrent synchronous writes. Each
+// worker uses a separate key and every successful Set retains its durability
+// guarantee. The sync count makes commit coalescing visible.
+func BenchmarkConcurrentDurableSet(b *testing.B) {
+	for _, workers := range []int{1, 2, 4, 8, 16} {
+		b.Run(fmt.Sprintf("writers=%d", workers), func(b *testing.B) {
+			db, err := Open(filepath.Join(b.TempDir(), "data.log"))
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer db.Close()
+			var syncCount atomic.Int64
+			syncLog := db.syncLog
+			db.syncLog = func() error { syncCount.Add(1); return syncLog() }
+			value := make([]byte, 256)
+			var wg sync.WaitGroup
+			samples := make([][]int64, workers)
+			start := make(chan struct{})
+			errs := make(chan error, workers)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < workers; i++ {
+				n := b.N / workers
+				if i < b.N%workers {
+					n++
+				}
+				wg.Add(1)
+				go func(id, n int) {
+					defer wg.Done()
+					<-start
+					key := []byte(fmt.Sprintf("writer-%d", id))
+					local := make([]int64, 0, n)
+					for j := 0; j < n; j++ {
+						started := time.Now()
+						err := db.Set(key, value)
+						local = append(local, time.Since(started).Nanoseconds())
+						if err != nil {
+							errs <- err
+							return
+						}
+					}
+					samples[id] = local
+				}(i, n)
+			}
+			close(start)
+			wg.Wait()
+			b.StopTimer()
+			close(errs)
+			for err := range errs {
+				b.Error(err)
+			}
+			if b.N > 0 {
+				b.ReportMetric(float64(syncCount.Load())/float64(b.N), "syncs/op")
+				var all []int64
+				for _, values := range samples {
+					all = append(all, values...)
+				}
+				if len(all) > 0 {
+					slices.Sort(all)
+					for _, percentile := range []int{50, 95, 99} {
+						index := (len(all) - 1) * percentile / 100
+						b.ReportMetric(float64(all[index])/1000, fmt.Sprintf("p%d-us", percentile))
+					}
+				}
+			}
+		})
+	}
 }

@@ -15,6 +15,17 @@ import (
 
 const recoveryBufSize = 128 * 1024
 
+var (
+	// ErrWriteOutcomeUnknown marks a write whose durable outcome could not be
+	// confirmed. Close and reopen the database and inspect state before retrying.
+	// A process crash or lost response can also leave an outcome unknown without
+	// the caller receiving this error.
+	ErrWriteOutcomeUnknown = errors.New("write outcome unknown")
+	// ErrDatabaseFailed marks an operation rejected because this instance is in
+	// a terminal failed state. The rejected operation itself was not applied.
+	ErrDatabaseFailed = errors.New("database has failed")
+)
+
 type DB struct {
 	fs    storageFS
 	log   *logFile
@@ -40,6 +51,15 @@ type DB struct {
 	lastMutationUnixNano atomic.Int64
 	autoCancel           context.CancelFunc
 	autoWG               sync.WaitGroup
+
+	commitMu      sync.Mutex
+	commitCond    *sync.Cond
+	commitQueue   []*commitRequest
+	commitBytes   int
+	commitOps     int
+	commitActive  bool
+	commitClosing bool
+	commitDone    chan struct{}
 
 	mu         sync.RWMutex
 	compacting chan struct{}
@@ -89,6 +109,11 @@ func openWithFS(fs storageFS, path string) (*DB, error) {
 		return nil, fmt.Errorf("open database: remove orphan compact file: %w", err)
 	}
 
+	if err := fs.Remove(path + ".upgrade"); err != nil && !errors.Is(err, os.ErrNotExist) {
+		_ = lock.release()
+		return nil, fmt.Errorf("open database: remove orphan upgrade file: %w", err)
+	}
+
 	log, err := openLogWithFS(fs, path)
 	if err != nil {
 		_ = lock.release()
@@ -102,13 +127,60 @@ func openWithFS(fs storageFS, path string) (*DB, error) {
 		releaseLock: lock.release,
 	}
 	db.setLog(log)
+	db.commitCond = sync.NewCond(&db.commitMu)
 	db.lastMutationUnixNano.Store(time.Now().UnixNano())
 	if err := db.recover(); err != nil {
 		_ = log.close()
 		_ = lock.release()
 		return nil, fmt.Errorf("recover database: %w", err)
 	}
+	if db.log.version == legacyLogVersion {
+		if err := db.upgradeLog(); err != nil {
+			_ = db.log.close()
+			_ = lock.release()
+			return nil, fmt.Errorf("upgrade database: %w", err)
+		}
+	}
 	return db, nil
+}
+
+// upgradeLog copies a fully recovered v1 log into a separate v2 file. Record
+// offsets remain unchanged; publication reuses compaction's OS-specific path.
+func (db *DB) upgradeLog() error {
+	path := db.log.path + ".upgrade"
+	file, err := db.fs.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o644)
+	if err != nil {
+		return fmt.Errorf("create upgrade file: %w", err)
+	}
+	cleanup := func() { _ = file.Close(); _ = db.fs.Remove(path) }
+	header := make([]byte, logHeaderSize)
+	copy(header, logMagic)
+	binary.BigEndian.PutUint32(header[8:], logVersion)
+	if n, err := file.WriteAt(header, 0); err != nil || n != len(header) {
+		cleanup()
+		if err == nil {
+			err = io.ErrShortWrite
+		}
+		return fmt.Errorf("write upgrade header: %w", err)
+	}
+	writer := &offsetWriter{file: file, offset: logHeaderSize}
+	if _, err := io.Copy(writer, io.NewSectionReader(db.log.file, logHeaderSize, db.fileSize-logHeaderSize)); err != nil {
+		cleanup()
+		return fmt.Errorf("copy upgrade records: %w", err)
+	}
+	if err := file.Sync(); err != nil {
+		cleanup()
+		return fmt.Errorf("sync upgrade file: %w", err)
+	}
+	if err := file.Close(); err != nil {
+		_ = db.fs.Remove(path)
+		return fmt.Errorf("close upgrade file: %w", err)
+	}
+	if err := db.publishCompactedLog(path); err != nil {
+		_ = db.fs.Remove(path)
+		return fmt.Errorf("publish upgrade: %w", err)
+	}
+	return nil
 }
 
 func (db *DB) setLog(log *logFile) {
@@ -119,6 +191,14 @@ func (db *DB) setLog(log *logFile) {
 }
 
 func (db *DB) Close() error {
+	db.commitMu.Lock()
+	db.commitClosing = true
+	db.commitCond.Broadcast()
+	commitDone := db.commitDone
+	db.commitMu.Unlock()
+	if commitDone != nil {
+		<-commitDone
+	}
 	if db.autoCancel != nil {
 		db.autoCancel()
 		db.autoWG.Wait()
@@ -152,7 +232,7 @@ func (db *DB) Get(key []byte) ([]byte, bool, error) {
 		return nil, false, fmt.Errorf("database is closed")
 	}
 	if db.failed != nil {
-		return nil, false, fmt.Errorf("database has failed: %w", db.failed)
+		return nil, false, fmt.Errorf("%w: %w", ErrDatabaseFailed, db.failed)
 	}
 
 	entry, ok := db.index[string(key)]
@@ -182,110 +262,13 @@ func (db *DB) Get(key []byte) ([]byte, bool, error) {
 }
 
 func (db *DB) Set(key, value []byte) error {
-	db.mu.Lock()
-	defer db.mu.Unlock()
-
-	if db.closed {
-		return fmt.Errorf("database is closed")
-	}
-	if db.failed != nil {
-		return fmt.Errorf("database has failed: %w", db.failed)
-	}
-
-	record := Record{
-		Op:    OpSet,
-		Key:   append([]byte(nil), key...),
-		Value: append([]byte(nil), value...),
-	}
-	data, err := encodeRecord(record)
-	if err != nil {
-		return fmt.Errorf("encode SET record: %w", err)
-	}
-
-	info, err := db.log.file.Stat()
-	if err != nil {
-		return fmt.Errorf("stat log before SET: %w", err)
-	}
-	previousEnd := info.Size()
-
-	entrySize := uint32(len(data))
-	if _, err := packIndexEntry(previousEnd, entrySize); err != nil {
-		return fmt.Errorf("pack index entry for SET: %w", err)
-	}
-
-	offset, err := db.log.appendRecord(data)
-	if err != nil {
-		return db.rollbackMutation(previousEnd, fmt.Errorf("append SET record: %w", err))
-	}
-	entry, err := packIndexEntry(offset, entrySize)
-	if err != nil {
-		return db.rollbackMutation(previousEnd, fmt.Errorf("pack index entry for SET: %w", err))
-	}
-	if err := db.syncLog(); err != nil {
-		return db.rollbackMutation(previousEnd, fmt.Errorf("sync SET record: %w", err))
-	}
-
-	k := string(record.Key)
-	if oldEntry, exists := db.index[k]; exists {
-		_, oldSize := unpackIndexEntry(oldEntry)
-		db.liveBytes -= int64(oldSize)
-	}
-	db.index[k] = entry
-	db.liveBytes += int64(entrySize)
-	db.fileSize = offset + int64(len(data))
-	db.sets++
-	db.lastMutationUnixNano.Store(time.Now().UnixNano())
-	return nil
+	record := Record{Op: OpSet, Key: key, Value: value}
+	return db.submitSingle(record)
 }
 
 // Delete is idempotent: deleting an absent key succeeds without appending.
 func (db *DB) Delete(key []byte) error {
-	db.mu.Lock()
-	defer db.mu.Unlock()
-
-	if db.closed {
-		return fmt.Errorf("database is closed")
-	}
-	if db.failed != nil {
-		return fmt.Errorf("database has failed: %w", db.failed)
-	}
-	record := Record{
-		Op:  OpDelete,
-		Key: append([]byte(nil), key...),
-	}
-	data, err := encodeRecord(record)
-	if err != nil {
-		return fmt.Errorf("encode DELETE record: %w", err)
-	}
-
-	k := string(record.Key)
-	oldEntry, ok := db.index[k]
-	if !ok {
-		db.deletes++
-		return nil
-	}
-
-	info, err := db.log.file.Stat()
-	if err != nil {
-		return fmt.Errorf("stat log before DELETE: %w", err)
-	}
-	previousEnd := info.Size()
-
-	offset, err := db.log.appendRecord(data)
-	if err != nil {
-		return db.rollbackMutation(previousEnd, fmt.Errorf("append DELETE record: %w", err))
-	}
-	if err := db.syncLog(); err != nil {
-		return db.rollbackMutation(previousEnd, fmt.Errorf("sync DELETE record: %w", err))
-	}
-
-	_, oldSize := unpackIndexEntry(oldEntry)
-	db.liveBytes -= int64(oldSize)
-	delete(db.index, k)
-	db.fileSize = offset + int64(len(data))
-	db.deletes++
-	db.lastMutationUnixNano.Store(time.Now().UnixNano())
-	return nil
+	return db.submitSingle(Record{Op: OpDelete, Key: key})
 }
 
 func (db *DB) deadBytes() int64 {
@@ -299,11 +282,11 @@ func (db *DB) deadBytes() int64 {
 func (db *DB) rollbackMutation(previousEnd int64, operationErr error) error {
 	if err := db.truncateLog(previousEnd); err != nil {
 		db.failed = errors.Join(operationErr, fmt.Errorf("rollback failed: %w", err))
-		return db.failed
+		return errors.Join(ErrWriteOutcomeUnknown, db.failed)
 	}
 	if err := db.syncLog(); err != nil {
 		db.failed = errors.Join(operationErr, fmt.Errorf("rollback sync failed: %w", err))
-		return db.failed
+		return errors.Join(ErrWriteOutcomeUnknown, db.failed)
 	}
 	db.fileSize = previousEnd
 	return operationErr
@@ -340,6 +323,48 @@ func (db *DB) recover() error {
 
 		if _, err := io.ReadFull(br, lengthPrefix[:]); err != nil {
 			return fmt.Errorf("read record length at offset %d: %w", offset, err)
+		}
+
+		if db.log.version == logVersion && string(lengthPrefix[:]) == batchFrameMagic {
+			if remaining < batchFrameHeaderSize {
+				if err := db.recoverTail(offset); err != nil {
+					return err
+				}
+				bytesTruncated = remaining
+				break
+			}
+			header := make([]byte, batchFrameHeaderSize)
+			copy(header, lengthPrefix[:])
+			if _, err := io.ReadFull(br, header[4:]); err != nil {
+				return fmt.Errorf("read batch header: %w", err)
+			}
+			_, _, err := decodeBatchFrame(header)
+			if !errors.Is(err, errIncompleteBatchFrame) {
+				return fmt.Errorf("invalid batch header at %d: %w", offset, err)
+			}
+			frameSize := int64(binary.BigEndian.Uint32(header[4:8]))
+			if frameSize > remaining {
+				if err := db.recoverTail(offset); err != nil {
+					return err
+				}
+				bytesTruncated = remaining
+				break
+			}
+			frame := make([]byte, int(frameSize))
+			copy(frame, header)
+			if _, err := io.ReadFull(br, frame[batchFrameHeaderSize:]); err != nil {
+				return fmt.Errorf("read batch frame: %w", err)
+			}
+			records, offsets, err := decodeBatchFrame(frame)
+			if err != nil {
+				return fmt.Errorf("decode batch frame at %d: %w", offset, err)
+			}
+			if err := db.applyBatchRecords(records, offsets, offset); err != nil {
+				return err
+			}
+			recordsScanned += int64(len(records))
+			offset += frameSize
+			continue
 		}
 
 		recordLength := binary.BigEndian.Uint32(lengthPrefix[:])
@@ -409,6 +434,39 @@ func (db *DB) recoverTail(offset int64) error {
 	}
 	if err := db.log.sync(); err != nil {
 		return fmt.Errorf("sync recovered log tail at offset %d: %w", offset, err)
+	}
+	return nil
+}
+
+// applyBatchRecords publishes a fully validated frame in record order.
+// The caller holds db.mu or is performing single-threaded recovery.
+func (db *DB) applyBatchRecords(records []Record, offsets []int, frameOffset int64) error {
+	var singleEntry [1]uint64
+	entries := singleEntry[:]
+	if len(records) > 1 {
+		entries = make([]uint64, len(records))
+	}
+	for i, record := range records {
+		if record.Op == OpSet {
+			entry, err := packIndexEntry(frameOffset+int64(offsets[i]), uint32(17+len(record.Key)+len(record.Value)))
+			if err != nil {
+				return fmt.Errorf("batch index entry: %w", err)
+			}
+			entries[i] = entry
+		}
+	}
+	for i, record := range records {
+		key := string(record.Key)
+		if old, exists := db.index[key]; exists {
+			_, size := unpackIndexEntry(old)
+			db.liveBytes -= int64(size)
+			delete(db.index, key)
+		}
+		if record.Op == OpSet {
+			db.index[key] = entries[i]
+			_, size := unpackIndexEntry(entries[i])
+			db.liveBytes += int64(size)
+		}
 	}
 	return nil
 }

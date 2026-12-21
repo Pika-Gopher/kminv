@@ -150,3 +150,36 @@ func TestCloseCancelsPacedAutoCompaction(t *testing.T) {
 		t.Fatal("Close did not cancel paced compaction")
 	}
 }
+
+// An aggressive configuration may compact a small all-live batch because its
+// frame is reclaimable. Once compacted, it must not repeatedly compact an idle
+// unchanged database.
+func TestAutoCompactBatchFrameOverhead(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "data.log"), WithAutoCompact(AutoCompactConfig{
+		MinFileSizeBytes: 1, SoftBloatRatio: .2, HardBloatRatio: .35, IdleWindow: time.Hour, CheckInterval: 5 * time.Millisecond,
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	batch := NewWriteBatch()
+	batch.Set([]byte("k"), []byte("v"))
+	if err := db.Write(batch); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for db.Stats().CompactionsCompleted == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("frame overhead did not trigger compaction")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	stats := db.Stats()
+	if stats.DeadBytes != 0 || stats.LiveKeys != 1 {
+		t.Fatalf("unexpected compacted stats: %+v", stats)
+	}
+	time.Sleep(75 * time.Millisecond)
+	if n := db.Stats().CompactionsCompleted; n != 1 {
+		t.Fatalf("idle compactions=%d, want 1", n)
+	}
+}

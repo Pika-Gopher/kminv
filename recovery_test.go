@@ -272,3 +272,78 @@ func assertRecoveryRecordReadable(t *testing.T, path string, offset int64, want 
 		t.Fatalf("record = %v, want %v", got, want)
 	}
 }
+
+// Exercise batch recovery against torn and corrupt on-disk frames.
+func TestBatchRecoveryTornTail(t *testing.T) {
+	complete, _, err := encodeBatchFrame([]Record{{Op: OpSet, Key: []byte("stable"), Value: []byte("yes")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending, _, err := encodeBatchFrame([]Record{{Op: OpSet, Key: []byte("a"), Value: []byte("one")}, {Op: OpSet, Key: []byte("b"), Value: []byte("two")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for cut := 0; cut < len(pending); cut++ {
+		path := filepath.Join(t.TempDir(), "db")
+		log, err := openLog(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		payload := append(append([]byte(nil), complete...), pending[:cut]...)
+		if _, err := log.file.WriteAt(payload, logHeaderSize); err != nil {
+			t.Fatal(err)
+		}
+		db := &DB{log: log, index: make(map[string]uint64)}
+		if err := db.recover(); err != nil {
+			t.Fatalf("cut %d: %v", cut, err)
+		}
+		if len(db.index) != 1 {
+			t.Fatalf("cut %d: partial batch visible", cut)
+		}
+		entry, ok := db.index["stable"]
+		if !ok {
+			t.Fatalf("cut %d: stable record missing", cut)
+		}
+		off, size := unpackIndexEntry(entry)
+		data, err := log.readRecordAt(off, size)
+		if err != nil {
+			t.Fatal(err)
+		}
+		record, err := decodeRecord(data)
+		if err != nil || string(record.Value) != "yes" {
+			t.Fatalf("cut %d: %v, %v", cut, record, err)
+		}
+		stat, err := log.file.Stat()
+		if err != nil || stat.Size() != int64(logHeaderSize+len(complete)) {
+			t.Fatalf("cut %d: file size %v, %v", cut, stat, err)
+		}
+		if err := log.close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestBatchRecoveryRejectsCompleteCorruption(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "db")
+	log, err := openLog(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.close()
+	frame, _, err := encodeBatchFrame([]Record{{Op: OpSet, Key: []byte("a"), Value: []byte("v")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	frame[len(frame)-1] ^= 1
+	if _, err := log.file.WriteAt(frame, logHeaderSize); err != nil {
+		t.Fatal(err)
+	}
+	db := &DB{log: log, index: make(map[string]uint64)}
+	if err := db.recover(); err == nil {
+		t.Fatal("expected corruption error")
+	}
+	stat, err := log.file.Stat()
+	if err != nil || stat.Size() != int64(logHeaderSize+len(frame)) {
+		t.Fatalf("corrupt data changed: %v, %v", stat, err)
+	}
+}

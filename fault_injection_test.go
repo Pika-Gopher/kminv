@@ -201,8 +201,8 @@ func TestFaultRollbackSyncFailureMarksDatabaseFailed(t *testing.T) {
 	}
 
 	err := db.Set([]byte("key"), []byte("new"))
-	if !errors.Is(err, firstSyncErr) || !errors.Is(err, rollbackSyncErr) {
-		t.Fatalf("Set() error = %v, want both sync errors", err)
+	if !errors.Is(err, firstSyncErr) || !errors.Is(err, rollbackSyncErr) || !errors.Is(err, ErrWriteOutcomeUnknown) {
+		t.Fatalf("Set() error = %v, want both sync errors and unknown outcome", err)
 	}
 	if db.failed == nil {
 		t.Fatal("db.failed = nil, want failed state")
