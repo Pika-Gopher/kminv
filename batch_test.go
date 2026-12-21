@@ -882,3 +882,111 @@ func TestSingleOperationBatchesSurviveReopen(t *testing.T) {
 		t.Fatalf("deleted key: %v %v", ok, err)
 	}
 }
+
+func TestConcurrentBatchesDuringOnlineCompaction(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "db")
+	started, resume := make(chan struct{}), make(chan struct{})
+	var release sync.Once
+	unblock := func() { release.Do(func() { close(resume) }) }
+	defer unblock()
+	fs := &faultFS{base: osStorageFS{}}
+	fs.onOpenFile = func(name string, flags int, perm os.FileMode) (storageFile, error) {
+		file, err := fs.base.OpenFile(name, flags, perm)
+		if err != nil || name != path+".compact" {
+			return file, err
+		}
+		first := true
+		return &faultFile{base: file, onSync: func() error {
+			if first {
+				first = false
+				close(started)
+				<-resume
+			}
+			return file.Sync()
+		}}, nil
+	}
+	db, err := openWithFS(fs, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { unblock(); _ = db.Close() }()
+	const writers, rounds = 16, 4
+	for i := 0; i < writers; i++ {
+		if err := db.Set([]byte(fmt.Sprintf("key-%02d", i)), []byte("old")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	compactDone := make(chan error, 1)
+	go func() { compactDone <- db.compact(0) }()
+	select {
+	case <-started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("compaction did not reach snapshot sync")
+	}
+	var wg sync.WaitGroup
+	errs := make(chan error, writers)
+	for i := 0; i < writers; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			key := []byte(fmt.Sprintf("key-%02d", id))
+			temp := []byte(fmt.Sprintf("temp-%02d", id))
+			for j := 0; j < rounds; j++ {
+				batch := NewWriteBatch()
+				batch.Set(key, []byte(fmt.Sprintf("value-%d", j)))
+				batch.Set(temp, []byte("temporary"))
+				batch.Delete(temp)
+				if err := db.Write(batch); err != nil {
+					errs <- err
+					return
+				}
+			}
+		}(i)
+	}
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(20 * time.Second):
+		t.Fatal("batch writers blocked during snapshot sync")
+	}
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
+	if t.Failed() {
+		return
+	}
+	unblock()
+	select {
+	case err := <-compactDone:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("compaction did not complete")
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < writers; i++ {
+		key := []byte(fmt.Sprintf("key-%02d", i))
+		value, ok, err := db.Get(key)
+		if err != nil || !ok || string(value) != "value-3" {
+			t.Fatalf("%s: %q %v %v", key, value, ok, err)
+		}
+		if _, ok, err := db.Get([]byte(fmt.Sprintf("temp-%02d", i))); err != nil || ok {
+			t.Fatalf("temporary key %d: %v %v", i, ok, err)
+		}
+	}
+	if err := db.Compact(); err != nil {
+		t.Fatal(err)
+	}
+	if stats := db.Stats(); stats.DeadBytes != 0 || stats.LiveKeys != writers {
+		t.Fatalf("post-compaction stats: %+v", stats)
+	}
+}

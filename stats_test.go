@@ -90,3 +90,50 @@ func TestDBStatsAndSub(t *testing.T) {
 			sr.RecoveryRecordsScanned, sr.RecoveryBytesTruncated)
 	}
 }
+
+// Frame bytes are reclaimable because an uncontended compaction rewrites the
+// live individual records without their original batch envelope.
+func TestBatchFrameAccountingAcrossRecoveryAndCompaction(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "batch-stats.log")
+	db := openTestDB(t, path)
+	batch := NewWriteBatch()
+	batch.Set([]byte("one"), []byte("1"))
+	batch.Set([]byte("two"), []byte("22"))
+	if err := db.Write(batch); err != nil {
+		t.Fatal(err)
+	}
+	before := db.Stats()
+	wantDead := int64(batchFrameHeaderSize + batchFrameFooterSize)
+	if before.DeadBytes != wantDead {
+		t.Fatalf("dead=%d, want frame overhead=%d", before.DeadBytes, wantDead)
+	}
+	if before.LiveKeys != 2 || before.LiveBytes+before.DeadBytes != before.FileSizeBytes-logHeaderSize {
+		t.Fatalf("inconsistent stats: %+v", before)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db = openTestDB(t, path)
+	recovered := db.Stats()
+	if recovered.FileSizeBytes != before.FileSizeBytes || recovered.LiveBytes != before.LiveBytes || recovered.DeadBytes != before.DeadBytes || recovered.BloatRatio != before.BloatRatio {
+		t.Fatalf("stats changed on recovery: before=%+v after=%+v", before, recovered)
+	}
+	if err := db.Compact(); err != nil {
+		t.Fatal(err)
+	}
+	after := db.Stats()
+	if after.DeadBytes != 0 || after.FileSizeBytes != before.FileSizeBytes-before.DeadBytes || after.LiveBytes != before.LiveBytes {
+		t.Fatalf("unexpected reclaim: before=%+v after=%+v", before, after)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db = openTestDB(t, path)
+	defer db.Close()
+	for _, item := range []struct{ key, value string }{{"one", "1"}, {"two", "22"}} {
+		value, ok, err := db.Get([]byte(item.key))
+		if err != nil || !ok || string(value) != item.value {
+			t.Fatalf("%s: %q %v %v", item.key, value, ok, err)
+		}
+	}
+}

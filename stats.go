@@ -6,8 +6,8 @@ type Stats struct {
 	// Storage layout (instantaneous gauges)
 	LiveKeys      int
 	FileSizeBytes int64
-	LiveBytes     int64
-	DeadBytes     int64
+	LiveBytes     int64   // Sizes of records currently referenced by the index.
+	DeadBytes     int64   // Reclaimable payload, including batch frame overhead.
 	BloatRatio    float64 // DeadBytes / (FileSizeBytes - HeaderSize); 0 if empty
 
 	// Startup recovery (captured once at Open())
