@@ -2,9 +2,9 @@
 
 kminv is a small embedded, single-instance Go key-value store. It accepts
 arbitrary byte-oriented keys and values, persists mutations in an append-only
-binary log, and maintains a bit-packed in-memory hash index. V2.1.0 supports
-concurrent reads, paced online compaction, and optional automatic compaction,
-alongside synchronous durable writes, buffered recovery, and `Stats()` diagnostics.
+binary log, and maintains a bit-packed in-memory hash index. V2.2.0 adds atomic
+write batches and group commit to concurrent reads, paced online compaction,
+optional automatic compaction, synchronous writes, and buffered recovery.
 
 ## Features
 
@@ -13,6 +13,7 @@ alongside synchronous durable writes, buffered recovery, and `Stats()` diagnosti
   OS exclusive file locking), returning `ErrDatabaseLocked` on concurrent opens.
 * Arbitrary `[]byte` keys and values, including empty and binary data.
 * Append-only durable log with IEEE CRC-32 checksummed records.
+* Atomic ordered write batches and group commit for concurrent durable writes.
 * Bit-packed `uint64` in-memory index (43-bit offset + 21-bit physical record
   size), enabling single-`ReadAt` lookups and exact $O(1)$ live/dead byte
   accounting without keeping values in RAM.
@@ -128,7 +129,7 @@ counts, and unterminated quotes print an error and return to the prompt. `EXIT`,
 `QUIT`, and EOF close the database before the process exits; input and shutdown
 errors are reported.
 
-On the v2.2 development branch, the CLI can stage an atomic write batch explicitly:
+The CLI can stage an atomic write batch explicitly:
 
 ```text
 BATCH BEGIN
@@ -140,15 +141,12 @@ BATCH COMMIT
 
 `BATCH SET` and `BATCH DELETE` queue operations in order; validation happens at commit. `GET` and `HAS` read committed data and do not see queued writes. Plain `SET` and `DELETE` are rejected while a batch is active, to avoid accidental writes outside it. Use `BATCH DISCARD` to cancel; quitting or EOF also discards a pending batch. `BATCH COMMIT` clears the pending batch even on error: if rollback cannot be confirmed, the write outcome is unknown, so do not blindly retry. This is a write batch, not a transaction with snapshot reads or read-modify-write isolation.
 
-## Planned v2.2
+## Compatibility
 
-V2.2 is planned to add atomic multi-key `WriteBatch` operations and group
-commit, so concurrent writes can share a sync while remaining separate atomic
-units. It is also planned to introduce log format version 2 and a safe upgrade
-path for existing version 1 databases; older releases would reject upgraded
-logs. These features are under development and not released. Further crash,
-cross-platform runtime, and performance validation is needed; see
-[v2.2-spec.md](./v2.2-spec.md).
+V2.2 opens version 1 logs and upgrades them to format 2 before writes. The
+upgrade uses a separate copy and requires temporary disk space. Older KMinV
+versions cannot open format 2 logs, so keep a backup before upgrading if you
+may need to return to an older version. Restoring it loses later changes.
 
 ## Behavior and limitations
 
@@ -160,6 +158,8 @@ cross-platform runtime, and performance validation is needed; see
   128 KB buffered reader to rebuild the in-memory index.
 * Each successful mutation is appended and synchronized (`File.Sync`) before
   the in-memory index is updated.
+* Batches are limited to 16 MiB encoded and 65,536 operations. Separate reads
+  do not form a snapshot; a batch is not a general transaction.
 * If a write or `File.Sync` fails, the database attempts to truncate back to
   the previous valid log end and sync the truncation. If rollback cannot be
   confirmed, the instance enters a terminal `failed` state and rejects further
@@ -168,7 +168,10 @@ cross-platform runtime, and performance validation is needed; see
 * Overwrites and deletes leave dead bytes in the append-only log until
   compaction reclaims them. Manual `Compact()` waits for completion; its online
   pre-copy permits foreground operations, while final catch-up and replacement
-  require exclusive access. Automatic compaction is opt-in.
+  require exclusive access. Writes hold the database lock through sync, so
+  slow storage during compaction can also delay reads. WSL scale tests observed
+  occasional multi-second pauses; validate latency on your own storage.
+  Automatic compaction is opt-in.
 * If a crash interrupts compaction, any orphan `<log path>.compact` file is
   removed automatically on the next `Open()` after acquiring the lock, leaving
   the intact authoritative log untouched.

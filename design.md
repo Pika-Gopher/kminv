@@ -6,7 +6,7 @@
 
 **Project type:** Persistent, embedded key-value database
 
-**Status:** V2.1.0 current; V2.2.0 planned. This document describes the V2.1.0 implementation; historical results are labeled by version. See [v2.2-spec.md](./v2.2-spec.md) for the proposed next version.
+**Status:** V2.2.0 release candidate. Historical results are labeled by version.
 
 ## 1. Project Overview
 
@@ -171,6 +171,16 @@ func (db *DB) Delete(key []byte) error
 
 func (db *DB) Compact() error
 
+func NewWriteBatch() *WriteBatch
+
+func (b *WriteBatch) Set(key, value []byte)
+
+func (b *WriteBatch) Delete(key []byte)
+
+func (b *WriteBatch) Reset()
+
+func (db *DB) Write(batch *WriteBatch) error
+
 func (db *DB) Stats() Stats
 
 func (s Stats) Sub(prev Stats) Stats
@@ -185,11 +195,11 @@ Opens or creates a database at the supplied path.
 Responsibilities:
 
 1. Acquire the exclusive single-instance lock at `<log path>.lock` (rejecting duplicate opens from both the same process and other processes with `ErrDatabaseLocked`).
-2. Remove any orphan `<log path>.compact` file left behind by an interrupted prior compaction.
+2. Remove orphan `<log path>.compact` and `<log path>.upgrade` files left by an interrupted operation.
 3. Open or create the authoritative log, releasing the lock if opening fails.
 4. Validate the file header.
 5. Recover and validate the authoritative log sequentially using buffered I/O, repairing only a clearly incomplete final tail, and rebuild the bit-packed in-memory index and exact `liveBytes` accounting.
-6. Return a usable `DB` instance only after successful initialization; release both the log handle and the lock if recovery fails.
+6. Upgrade a recovered format 1 log using a synced separate copy, then return a usable `DB`; release resources if initialization fails.
 
 If unrecoverable corruption is detected, `Open` returns an error.
 
@@ -249,12 +259,12 @@ Closes the database safely.
 
 It must:
 
-1. Cancel and wait for the optional background scheduler.
+1. Stop commit admission and wait for accepted work; cancel and wait for the optional background scheduler.
 2. Wait for any active manual compaction, then mark the instance closed while holding `db.mu`.
 3. Close the log and release the single-instance lock even if log closure fails.
 4. Return log-close and/or lock-release errors, preserving both via `errors.Join` when both fail.
 
-Operations may continue while `Close` waits for an active compaction. Once marked closed, the instance remains terminally closed even if log closure or lock release returns an error. Repeated `Close()` calls return `nil`.
+Reads may continue while `Close` waits for active compaction; new writes are rejected after commit admission closes. Once marked closed, the instance remains terminally closed even if log closure or lock release returns an error. Repeated `Close()` calls return `nil`.
 
 ### 4.8 CLI boundary
 
@@ -265,6 +275,7 @@ SET <key> <value>
 GET <key>
 DELETE <key>
 HAS <key>
+BATCH BEGIN | SET <key> <value> | DELETE <key> | COMMIT | DISCARD
 COMPACT
 STATS
 HELP
@@ -278,7 +289,7 @@ Commands are case-insensitive. Arguments are separated by whitespace, and double
 
 ## 5. On-Disk Log Format
 
-The database uses a binary append-only log. Its format is unchanged from V1.x and V2.0.0.
+The database uses a binary append-only log. Format 2 preserves individual record encoding and adds frames for atomic batches.
 
 ### 5.1 File header
 
@@ -287,7 +298,7 @@ Every log starts with a 12-byte header.
 | Field | Size | Encoding |
 | ----- | ----- | ----- |
 | Magic | 8 bytes | ASCII `MINIKVDB` |
-| Version | 4 bytes | Unsigned big-endian integer; value `1` |
+| Version | 4 bytes | Unsigned big-endian integer; current value `2` |
 
 A missing or truncated header is an initialization error. An unrecognized magic or unsupported version is not silently repaired.
 
@@ -336,6 +347,14 @@ Before encoding or after decoding, a record must satisfy:
 7. The complete record fits within the supported maximum size.
 
 The codec validates lengths before allocation or slicing so malformed records cannot cause unbounded allocations, integer overflow, or panics.
+
+### 5.5 Atomic batch frame and upgrade
+
+A format 2 log can contain standalone records and batch frames. A frame has a 16-byte header: `KMB2` (4 bytes), total frame size (4), operation count (4), and IEEE CRC-32 of the first 12 bytes (4). It contains the normal encoded records, followed by a 4-byte IEEE CRC-32 of header and records and the 4-byte footer `END2`. Integers are big-endian. Frames are limited to 16 MiB and 65,536 operations. The index points directly to individual records inside a frame.
+
+Recovery validates the complete frame before applying its operations. A clearly incomplete trailing frame is truncated and synced; an invalid complete frame is rejected. A complete unacknowledged frame can survive a crash. CRC detects many forms of damage but cannot guarantee detection of every corruption.
+
+Opening format 1 first recovers it, then copies the recovered log to `.upgrade` with a format 2 header, syncs and closes the copy, and publishes it through the log replacement path. Record offsets are unchanged. An interrupted operation may leave an orphan `.upgrade`, removed on the next open. This requires temporary disk space; older releases reject format 2, so retain a pre-upgrade backup if rollback is needed.
 
 ## 6. Shared Record Model
 
@@ -633,7 +652,7 @@ The suite uses `for b.Loop()` (Go 1.24+) and reports `MB-disk`, `%-bloat`, `MB-r
 | `BenchmarkDBMixedWorkload` (95r/5w uniform / zipf) | p50 0.83–1.03 µs, p95 444–590 µs, p99 1.29–2.82 ms / p50 0.64–0.84 µs, p95 394–562 µs, p99 1.30–2.15 ms |
 | `BenchmarkDBCompact` (10k / 50k / 100k live, 50% bloat) | 16–19 ms (2.76 MB) / 84–107 ms (13.78 MB) / 161–189 ms (27.56 MB reclaimed) |
 
-V2.1.0 also includes opt-in GB-scale tests in `scale_test.go`, `cache_compare_linux_test.go`, and `foreground_compare_test.go`. The cache test compares the same Zipfian trace across random and heat-packed layouts and reports process storage reads and system-wide swap counters. Its Linux eviction hint is advisory, and WSL guest storage reads can be served by the host cache. Exploratory runs are workload-specific and are not a general performance guarantee; run the tests on the target system before drawing conclusions.
+The repository also includes opt-in GB-scale tests in `scale_test.go`, `cache_compare_linux_test.go`, and `bench/peer/scale_test.go`. The cache test compares the same Zipfian trace across random and heat-packed layouts and reports process storage reads and system-wide swap counters. Its Linux eviction hint is advisory, and WSL guest storage reads can be served by the host cache. Exploratory runs are workload-specific and are not a general performance guarantee; run the tests on the target system before drawing conclusions.
 
 ## 16. Implementation Summary
 
@@ -662,9 +681,13 @@ V2.1.0 also includes opt-in GB-scale tests in `scale_test.go`, `cache_compare_li
 * Added heat-sorted paced pre-copy, delta replay, and opt-in automatic compaction.
 * Added concurrency, fault, process-termination, and large-scale comparison tests. WSL race tests and the native Windows database test suite have passed; macOS test binaries have been cross-compiled but not run on macOS.
 
-### V2.2.0 - Atomic Batches and Group Commit (Planned)
+### V2.2.0 - Atomic Batches and Group Commit
 
-The planned design adds crash-atomic multi-key batches and shares syncs among concurrent requests. It introduces checked version 2 log framing and a safe upgrade for version 1 logs; old binaries reject upgraded logs. The implementation has initial framing, migration, resource limits, and queue/lifecycle coordination; crash and cross-platform runtime validation remain in progress. It retains the embedded, single-instance point-operation model; see [v2.2-spec.md](./v2.2-spec.md). These features are under development and are not yet released.
+Atomic `WriteBatch` operations group ordered sets and deletes into one recoverable unit. The CLI stages them explicitly; reads see committed state, and separate reads do not form a snapshot. Concurrent `Set`, `Delete`, and `Write` requests can share a sync without becoming one transaction. A separate queue mutex permits admission during a sync; no artificial delay is added to gather work. Queue reservations are bounded to 64 MiB and 65,536 operations; a cohort is bounded separately to 16 MiB and 65,536 operations. Caller-owned data and the active cohort are outside the queue bound.
+
+Each cohort appends its independent units, syncs, then publishes index updates under the database lock. A confirmed rollback returns an error without publishing; an unconfirmed rollback or post-sync publication failure returns `ErrWriteOutcomeUnknown` and puts the instance in a failed state. Later rejected operations report `ErrDatabaseFailed`. An unacknowledged write can survive a crash, so callers need their own idempotency strategy. Compaction copies live records without original frame overhead, then replays concurrent standalone records and whole batch frames. Frame overhead counts as dead bytes and is reclaimable by later compaction.
+
+Windows replacement retries access-denied and sharing-violation failures for up to 50 ms; persistent failures are reported. WSL scale tests observed occasional multi-second foreground pauses during compaction, including slow write syncs that block reads. Periodic pre-copy sync was explored only in test code and is not part of production. Process-termination tests do not simulate power loss; validate latency and durability assumptions on deployment storage.
 
 ## 17. Repository Structure
 
@@ -678,6 +701,7 @@ kminv/
 ├── go.mod
 ├── go.sum
 ├── db.go
+├── batch.go
 ├── index.go
 ├── record.go
 ├── log.go
@@ -692,6 +716,7 @@ kminv/
 ├── lock_unix.go
 ├── lock_windows.go
 ├── db_test.go
+├── batch_test.go
 ├── index_test.go
 ├── record_test.go
 ├── log_test.go
@@ -703,7 +728,6 @@ kminv/
 ├── auto_compact_test.go
 ├── online_crash_test.go
 ├── scale_test.go
-├── foreground_compare_test.go
 ├── cache_compare_linux_test.go
 ├── verifiable_recovery_test.go
 ├── stats_test.go
