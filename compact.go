@@ -53,7 +53,7 @@ func (db *DB) compactContext(ctx context.Context, maxBytesPerSecond int64) error
 	if db.failed != nil {
 		err := db.failed
 		db.mu.Unlock()
-		return fmt.Errorf("database has failed: %w", err)
+		return fmt.Errorf("%w: %w", ErrDatabaseFailed, err)
 	}
 	if db.compacting != nil {
 		db.mu.Unlock()
@@ -192,7 +192,7 @@ func (db *DB) compactContext(ctx context.Context, maxBytesPerSecond int64) error
 	defer db.mu.Unlock()
 	if db.failed != nil {
 		cleanupTemp()
-		return fmt.Errorf("database has failed: %w", db.failed)
+		return fmt.Errorf("%w: %w", ErrDatabaseFailed, db.failed)
 	}
 	// Replay all committed mutations appended since the snapshot.
 	for offset := cutoff; offset < db.fileSize; {

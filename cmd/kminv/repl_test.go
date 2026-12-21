@@ -322,7 +322,7 @@ func TestREPLBatchCommitAndDiscard(t *testing.T) {
 }
 
 func TestREPLBatchCommitFailureClearsBatch(t *testing.T) {
-	db := &fakeDatabase{batchErr: errors.New("injected failure")}
+	db := &fakeDatabase{batchErr: errors.Join(kminv.ErrWriteOutcomeUnknown, errors.New("injected failure"))}
 	var output strings.Builder
 	if err := runREPL(db, strings.NewReader("BATCH BEGIN\nBATCH SET k v\nBATCH COMMIT\nBATCH COMMIT\nEXIT\n"), &output); err != nil {
 		t.Fatal(err)
@@ -330,7 +330,7 @@ func TestREPLBatchCommitFailureClearsBatch(t *testing.T) {
 	if db.batchWrites != 1 {
 		t.Fatalf("Write calls=%d", db.batchWrites)
 	}
-	for _, want := range []string{"batch cleared", "outcome may be unknown", "no active batch"} {
+	for _, want := range []string{"batch cleared", "outcome unknown", "no active batch"} {
 		if !strings.Contains(output.String(), want) {
 			t.Fatalf("missing %q: %s", want, output.String())
 		}
@@ -378,5 +378,16 @@ func TestREPLBatchRejectsInvalidTransitions(t *testing.T) {
 	}
 	if db.batchWrites != 0 {
 		t.Fatalf("unexpected batch commits: %d", db.batchWrites)
+	}
+}
+
+func TestREPLConfirmedBatchFailureDoesNotClaimUnknownOutcome(t *testing.T) {
+	db := &fakeDatabase{batchErr: errors.New("validation failed")}
+	var output strings.Builder
+	if err := runREPL(db, strings.NewReader("BATCH BEGIN\nBATCH SET k v\nBATCH COMMIT\nEXIT\n"), &output); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(output.String(), "batch cleared") || strings.Contains(output.String(), "outcome unknown") {
+		t.Fatalf("output: %s", output.String())
 	}
 }

@@ -1,6 +1,7 @@
 package kminv
 
 import (
+	"errors"
 	"fmt"
 	"time"
 )
@@ -78,7 +79,7 @@ func (db *DB) submitEmpty() error {
 		return fmt.Errorf("database is closed")
 	}
 	if db.failed != nil {
-		return fmt.Errorf("database has failed: %w", db.failed)
+		return fmt.Errorf("%w: %w", ErrDatabaseFailed, db.failed)
 	}
 	return nil
 }
@@ -187,7 +188,7 @@ func (db *DB) commitCohort(cohort []*commitRequest) error {
 		return fmt.Errorf("database is closed")
 	}
 	if db.failed != nil {
-		return fmt.Errorf("database has failed: %w", db.failed)
+		return fmt.Errorf("%w: %w", ErrDatabaseFailed, db.failed)
 	}
 	info, err := db.log.file.Stat()
 	if err != nil {
@@ -251,7 +252,7 @@ func (db *DB) commitCohort(cohort []*commitRequest) error {
 			}
 			if err := db.applyBatchRecords(req.records, req.offsets, starts[i]); err != nil {
 				db.failed = err
-				return err
+				return errors.Join(ErrWriteOutcomeUnknown, err)
 			}
 		}
 		db.fileSize = previousEnd + int64(len(data))

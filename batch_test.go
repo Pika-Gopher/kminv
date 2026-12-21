@@ -365,8 +365,8 @@ func TestGroupCommitFailureRollsBackAllWaiters(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := 0; i < writers; i++ {
-		if err := <-results; err == nil {
-			t.Fatal("expected cohort failure")
+		if err := <-results; err == nil || errors.Is(err, ErrWriteOutcomeUnknown) {
+			t.Fatalf("confirmed rollback error = %v", err)
 		}
 	}
 	if err := db.Close(); err != nil {
@@ -426,11 +426,20 @@ func TestBatchUnconfirmedRollbackIsOutcomeUnknown(t *testing.T) {
 	b := NewWriteBatch()
 	b.Set([]byte("a"), []byte("one"))
 	b.Set([]byte("b"), []byte("two"))
-	if err := db.Write(b); err == nil {
-		t.Fatal("expected failure")
+	if err := db.Write(b); !errors.Is(err, ErrWriteOutcomeUnknown) {
+		t.Fatalf("write outcome error = %v", err)
 	}
-	if _, _, err := db.Get([]byte("a")); err == nil {
-		t.Fatal("failed database allowed read")
+	if _, _, err := db.Get([]byte("a")); !errors.Is(err, ErrDatabaseFailed) || errors.Is(err, ErrWriteOutcomeUnknown) {
+		t.Fatalf("failed database read error = %v", err)
+	}
+	if err := db.Set([]byte("later"), []byte("v")); !errors.Is(err, ErrDatabaseFailed) || errors.Is(err, ErrWriteOutcomeUnknown) {
+		t.Fatalf("later rejected write = %v", err)
+	}
+	if err := db.Write(NewWriteBatch()); !errors.Is(err, ErrDatabaseFailed) || errors.Is(err, ErrWriteOutcomeUnknown) {
+		t.Fatalf("empty batch after failure = %v", err)
+	}
+	if err := db.Compact(); !errors.Is(err, ErrDatabaseFailed) || errors.Is(err, ErrWriteOutcomeUnknown) {
+		t.Fatalf("compact after failure = %v", err)
 	}
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
@@ -1128,5 +1137,78 @@ func TestMixedBatchRecoveryAgainstModel(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestGroupCommitUnknownOutcomeOnlyForAffectedCohort(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "db")
+	db, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := db.syncLog
+	started, release := make(chan struct{}), make(chan struct{})
+	syncErr, truncateErr := errors.New("injected sync failure"), errors.New("injected truncate failure")
+	calls := 0
+	db.syncLog = func() error {
+		calls++
+		if calls == 1 {
+			close(started)
+			<-release
+			return original()
+		}
+		return syncErr
+	}
+	db.truncateLog = func(int64) error { return truncateErr }
+	first := make(chan error, 1)
+	go func() { first <- db.Set([]byte("first"), []byte("ok")) }()
+	<-started
+	const writers = 4
+	results := make(chan error, writers)
+	for i := 0; i < writers; i++ {
+		go func(i int) { results <- db.Set([]byte(fmt.Sprintf("key%d", i)), []byte("value")) }(i)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		db.commitMu.Lock()
+		queued := len(db.commitQueue)
+		db.commitMu.Unlock()
+		if queued == writers {
+			break
+		}
+		if time.Now().After(deadline) {
+			close(release)
+			t.Fatal("writers did not queue")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	close(release)
+	if err := <-first; err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < writers; i++ {
+		err := <-results
+		if !errors.Is(err, ErrWriteOutcomeUnknown) || !errors.Is(err, syncErr) || !errors.Is(err, truncateErr) {
+			t.Fatalf("cohort outcome: %v", err)
+		}
+	}
+	if err := db.Set([]byte("later"), []byte("v")); !errors.Is(err, ErrDatabaseFailed) || errors.Is(err, ErrWriteOutcomeUnknown) {
+		t.Fatalf("later write: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for i := 0; i < writers; i++ {
+		if _, ok, err := db.Get([]byte(fmt.Sprintf("key%d", i))); err != nil || !ok {
+			t.Fatalf("recovered key %d: %v %v", i, ok, err)
+		}
+	}
+	if _, ok, err := db.Get([]byte("later")); err != nil || ok {
+		t.Fatalf("later write applied: %v %v", ok, err)
 	}
 }

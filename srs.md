@@ -206,7 +206,7 @@ The detailed design reference is [v2.2-spec.md](./v2.2-spec.md). V2.2 remains an
 * Coalesce independent concurrent `Set`, `Delete`, and `Write` requests into bounded cohorts sharing a sync. Each request remains a separate atomic unit; never split a user batch across cohorts.
 * Preserve linearizability and admission order. Publish updates only after sync succeeds; notify successful callers after publication. Do not add a deliberate delay for a lone writer.
 * Bound batch and queued work; writers wait when the queue is full and must wake on shutdown or failure. Numeric limits, configuration, and lifecycle coordination remain open.
-* On write or sync failure, attempt truncate to the previous end and sync the rollback. If rollback is unconfirmed, enter the failed state and report an unknown outcome. Crashes before acknowledgment can also leave outcomes unknown.
+* On write or sync failure, attempt truncate to the previous end and sync the rollback. If rollback is unconfirmed, enter the failed state and return `ErrWriteOutcomeUnknown` for affected requests. Subsequent operations rejected because the instance already failed return `ErrDatabaseFailed` without marking their own outcomes unknown. Crashes before acknowledgment can also leave outcomes unknown.
 * Adapt online compaction, recovery, accounting, and close to the new format and queue. Ensure enqueueing can proceed during a previous sync.
 
 ## 3.3 Verification and benchmarks

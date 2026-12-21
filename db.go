@@ -15,6 +15,17 @@ import (
 
 const recoveryBufSize = 128 * 1024
 
+var (
+	// ErrWriteOutcomeUnknown marks a write whose durable outcome could not be
+	// confirmed. Close and reopen the database and inspect state before retrying.
+	// A process crash or lost response can also leave an outcome unknown without
+	// the caller receiving this error.
+	ErrWriteOutcomeUnknown = errors.New("write outcome unknown")
+	// ErrDatabaseFailed marks an operation rejected because this instance is in
+	// a terminal failed state. The rejected operation itself was not applied.
+	ErrDatabaseFailed = errors.New("database has failed")
+)
+
 type DB struct {
 	fs    storageFS
 	log   *logFile
@@ -221,7 +232,7 @@ func (db *DB) Get(key []byte) ([]byte, bool, error) {
 		return nil, false, fmt.Errorf("database is closed")
 	}
 	if db.failed != nil {
-		return nil, false, fmt.Errorf("database has failed: %w", db.failed)
+		return nil, false, fmt.Errorf("%w: %w", ErrDatabaseFailed, db.failed)
 	}
 
 	entry, ok := db.index[string(key)]
@@ -271,11 +282,11 @@ func (db *DB) deadBytes() int64 {
 func (db *DB) rollbackMutation(previousEnd int64, operationErr error) error {
 	if err := db.truncateLog(previousEnd); err != nil {
 		db.failed = errors.Join(operationErr, fmt.Errorf("rollback failed: %w", err))
-		return db.failed
+		return errors.Join(ErrWriteOutcomeUnknown, db.failed)
 	}
 	if err := db.syncLog(); err != nil {
 		db.failed = errors.Join(operationErr, fmt.Errorf("rollback sync failed: %w", err))
-		return db.failed
+		return errors.Join(ErrWriteOutcomeUnknown, db.failed)
 	}
 	db.fileSize = previousEnd
 	return operationErr

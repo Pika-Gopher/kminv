@@ -219,7 +219,10 @@ func (s *replSession) batchCommand(output io.Writer, args []string) error {
 		batch := s.batch
 		s.batch = nil
 		if err := s.db.Write(batch); err != nil {
-			return fmt.Errorf("BATCH COMMIT failed; batch cleared, outcome may be unknown: %w", err)
+			if errors.Is(err, kminv.ErrWriteOutcomeUnknown) {
+				return fmt.Errorf("BATCH COMMIT failed; batch cleared, outcome unknown: %w", err)
+			}
+			return fmt.Errorf("BATCH COMMIT failed; batch cleared: %w", err)
 		}
 		_, err := fmt.Fprintln(output, "OK")
 		return err

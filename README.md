@@ -164,11 +164,7 @@ cross-platform runtime, and performance validation is needed; see
   the previous valid log end and sync the truncation. If rollback cannot be
   confirmed, the instance enters a terminal `failed` state and rejects further
   `Get`, `Set`, `Delete`, and `Compact` calls until closed and reopened.
-* **Ambiguous write outcomes:** If a complete, valid record reaches disk,
-  `File.Sync` fails, and rollback truncation also fails, the caller receives an
-  error and the instance enters `failed`, yet the valid record will be
-  recovered on the next `Open()`. Treat any write error that triggers a failed
-  state as outcome-unknown until reopened.
+* **Write errors:** `errors.Is(err, kminv.ErrWriteOutcomeUnknown)` marks a write whose outcome could not be confirmed. Close and reopen the database and inspect the application state before deciding whether to retry. `errors.Is(err, kminv.ErrDatabaseFailed)` marks an operation rejected because the instance was already in a terminal failed state; that rejected operation was not applied. A process crash or lost response can still leave the outcome unknown without returning an error.
 * Overwrites and deletes leave dead bytes in the append-only log until
   compaction reclaims them. Manual `Compact()` waits for completion; its online
   pre-copy permits foreground operations, while final catch-up and replacement
@@ -187,6 +183,22 @@ cross-platform runtime, and performance validation is needed; see
 * `Close()` is terminal. Log-close and lock-release errors are preserved via
   `errors.Join`, and lock release is attempted even if closing the log fails.
   Repeated `Close()` calls are no-ops and return `nil`.
+
+For example, after importing Go's `errors` package, an application can distinguish these cases:
+
+```go
+err := db.Write(batch)
+switch {
+case err == nil:
+    // The batch committed successfully.
+case errors.Is(err, kminv.ErrWriteOutcomeUnknown):
+    // Close, reopen, and inspect application state before deciding whether to retry.
+case errors.Is(err, kminv.ErrDatabaseFailed):
+    // This operation was rejected; close and reopen the failed instance.
+default:
+    // Handle a validation, closed-database, or confirmed-rollback error.
+}
+```
 
 ## Testing
 
