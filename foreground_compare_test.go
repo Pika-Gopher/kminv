@@ -80,7 +80,7 @@ func (f *diagnosticFile) Sync() error {
 	return f.fs.record("sync compact log", f.storageFile.Sync)
 }
 
-// TestForegroundCompactionLatency is opt-in: it writes and compacts 1 GiB.
+// TestForegroundCompactionLatency is opt-in: it writes and compacts 1 GiB by default.
 func TestForegroundCompactionLatency(t *testing.T) {
 	if os.Getenv("KMINV_FOREGROUND_COMPARE") != "1" {
 		t.Skip("set KMINV_FOREGROUND_COMPARE=1")
@@ -101,18 +101,54 @@ func TestForegroundCompactionLatency(t *testing.T) {
 		}
 		syncEveryBytes = parsed
 	}
-	db, err := Open(filepath.Join(t.TempDir(), "data.log"))
+	datasetMiB := 1024
+	if raw := os.Getenv("KMINV_FOREGROUND_DATASET_MIB"); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed < 16 || parsed > 8192 {
+			t.Fatal("KMINV_FOREGROUND_DATASET_MIB must be 16..8192")
+		}
+		datasetMiB = parsed
+	}
+	path := filepath.Join(t.TempDir(), "data.log")
+	bulkFixture := os.Getenv("KMINV_FOREGROUND_BULK_FIXTURE") == "1"
+	value := make([]byte, 1<<20)
+	if bulkFixture {
+		log, err := openLog(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < datasetMiB; i++ {
+			data, err := encodeRecord(Record{Op: OpSet, Key: []byte(fmt.Sprintf("key-%04d", i)), Value: value})
+			if err != nil {
+				_ = log.close()
+				t.Fatal(err)
+			}
+			if _, err := log.appendRecord(data); err != nil {
+				_ = log.close()
+				t.Fatal(err)
+			}
+		}
+		if err := log.sync(); err != nil {
+			_ = log.close()
+			t.Fatal(err)
+		}
+		if err := log.close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db, err := Open(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	value := make([]byte, 1<<20)
-	for i := 0; i < 1024; i++ {
-		if err := db.Set([]byte(fmt.Sprintf("key-%04d", i)), value); err != nil {
-			t.Fatal(err)
+	if !bulkFixture {
+		for i := 0; i < datasetMiB; i++ {
+			if err := db.Set([]byte(fmt.Sprintf("key-%04d", i)), value); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
-	t.Logf("dataset=%d bytes", db.Stats().FileSizeBytes)
+	t.Logf("dataset=%d bytes bulk_fixture=%t", db.Stats().FileSizeBytes, bulkFixture)
 	var trace *diagnosticFS
 	if os.Getenv("KMINV_TRACE_COMPACTION") == "1" || syncEveryBytes > 0 {
 		trace = &diagnosticFS{storageFS: db.fs, syncEveryBytes: syncEveryBytes}
